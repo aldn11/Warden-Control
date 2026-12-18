@@ -6,14 +6,22 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::providers::local_shell::{DisconnectCallback, LocalShellProvider, OutputCallback};
+use crate::providers::sftp::{
+    resolve_cd_target, CdHeuristicTracker, Osc7Parser, SftpClient, SftpSessionStatus,
+};
 use crate::providers::ssh::SshProvider;
 use crate::providers::{ProtocolKind, SessionProvider};
+use crate::telemetry::{
+    spawn_telemetry_collector, TelemetryCallback, TelemetryHandle, TelemetrySnapshot,
+};
 use crate::vault::bookmarks::SessionBookmark;
 use crate::vault::credentials::ResolvedCredentialSecret;
 use crate::vault::VaultService;
 
 pub const TERMINAL_OUTPUT_EVENT: &str = "terminal-output";
 pub const SESSION_STATUS_EVENT: &str = "session-status-changed";
+
+pub type CwdChangedCallback = Arc<dyn Fn(String, String, &'static str) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -59,9 +67,34 @@ pub struct SessionStatusPayload {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Default)]
+struct SessionCwdState {
+    home_path: Option<String>,
+    current_path: Option<String>,
+    previous_path: Option<String>,
+}
+
+impl SessionCwdState {
+    fn set_current(&mut self, next: String) -> bool {
+        if self.current_path.as_deref() == Some(next.as_str()) {
+            return false;
+        }
+        self.previous_path = self.current_path.take();
+        self.current_path = Some(next);
+        true
+    }
+}
+
 struct ManagedSession {
     info: ActiveSessionInfo,
     provider: Arc<dyn SessionProvider>,
+    ssh_provider: Option<Arc<SshProvider>>,
+    sftp: Option<Arc<SftpClient>>,
+    cwd_state: Arc<Mutex<SessionCwdState>>,
+    cd_tracker: Mutex<CdHeuristicTracker>,
+    on_cwd_changed: Option<CwdChangedCallback>,
+    telemetry_handle: Option<TelemetryHandle>,
+    latest_telemetry: Arc<Mutex<Option<TelemetrySnapshot>>>,
 }
 
 #[derive(Default)]
@@ -101,19 +134,26 @@ impl SessionManager {
             host: "localhost".to_string(),
             port: 0,
             status: SessionStatus::Connected,
-            // Regra inviolável: toda Sessão Ativa nasce com política OFF
+            // Inviolable rule: every Active Session starts with AI policy OFF
             ai_policy: AiAccessPolicy::Off,
         };
 
         let mut guard = self
             .sessions
             .lock()
-            .map_err(|_| AppError::Internal("Lock do SessionManager corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
         guard.insert(
             session_id,
             ManagedSession {
                 info: info.clone(),
                 provider: Arc::new(provider),
+                ssh_provider: None,
+                sftp: None,
+                cwd_state: Arc::new(Mutex::new(SessionCwdState::default())),
+                cd_tracker: Mutex::new(CdHeuristicTracker::new()),
+                on_cwd_changed: None,
+                telemetry_handle: None,
+                latest_telemetry: Arc::new(Mutex::new(None)),
             },
         );
         Ok(info)
@@ -128,12 +168,14 @@ impl SessionManager {
         rows: u16,
         on_output: impl Fn(String, Vec<u8>) + Send + Sync + 'static,
         on_disconnect: impl Fn(String, String) + Send + Sync + 'static,
+        on_cwd_changed: CwdChangedCallback,
+        on_telemetry: TelemetryCallback,
     ) -> AppResult<ActiveSessionInfo> {
         let vault_for_read = Arc::clone(&vault);
         let (bookmark, resolved_cred) = tokio::task::spawn_blocking(move || {
             let guard = vault_for_read
                 .lock()
-                .map_err(|_| AppError::Internal("Falha ao acessar estado do Cofre".to_string()))?;
+                .map_err(|_| AppError::Internal("Failed to access Vault state".to_string()))?;
             let bm = guard.get_bookmark(&bookmark_id)?;
             let cred = match bm.credential_id.as_deref() {
                 Some(cid) => Some(guard.resolve_credential_secret(cid)?),
@@ -142,7 +184,7 @@ impl SessionManager {
             Ok::<_, AppError>((bm, cred))
         })
         .await
-        .map_err(|e| AppError::Internal(format!("Falha na tarefa de leitura do Cofre: {e}")))??;
+        .map_err(|e| AppError::Internal(format!("Vault read task failed: {e}")))??;
 
         match bookmark.protocol {
             ProtocolKind::Shell => {
@@ -151,8 +193,7 @@ impl SessionManager {
             ProtocolKind::Ssh => {
                 let credential = resolved_cred.ok_or_else(|| {
                     AppError::Validation(
-                        "Vincule uma credencial da Lista de Usuários a este bookmark antes de conectar"
-                            .to_string(),
+                        "Link a User Credential to this bookmark before connecting".to_string(),
                     )
                 })?;
                 self.open_ssh_session(
@@ -163,14 +204,23 @@ impl SessionManager {
                     rows,
                     on_output,
                     on_disconnect,
+                    on_cwd_changed,
+                    on_telemetry,
                 )
                 .await
             }
-            ProtocolKind::Sftp => Err(AppError::Validation(
-                "Sessões SFTP estarão disponíveis em breve na Milestone 2".to_string(),
-            )),
+            ProtocolKind::Sftp => {
+                let credential = resolved_cred.ok_or_else(|| {
+                    AppError::Validation(
+                        "Link a User Credential to this SFTP bookmark before connecting"
+                            .to_string(),
+                    )
+                })?;
+                self.open_sftp_session(&bookmark, credential, vault, on_disconnect)
+                    .await
+            }
             other => Err(AppError::Validation(format!(
-                "Protocolo {} não disponível na V1",
+                "Protocol {} is not available in V1",
                 other.metadata().name
             ))),
         }
@@ -186,26 +236,85 @@ impl SessionManager {
         rows: u16,
         on_output: impl Fn(String, Vec<u8>) + Send + Sync + 'static,
         on_disconnect: impl Fn(String, String) + Send + Sync + 'static,
+        on_cwd_changed: CwdChangedCallback,
+        on_telemetry: TelemetryCallback,
     ) -> AppResult<ActiveSessionInfo> {
         let session_id = Uuid::new_v4().to_string();
         let out_id = session_id.clone();
         let disc_id = session_id.clone();
 
-        let output_cb: OutputCallback = Arc::new(move |bytes| on_output(out_id.clone(), bytes));
+        let cwd_state = Arc::new(Mutex::new(SessionCwdState::default()));
+        let osc7_parser = Arc::new(Mutex::new(Osc7Parser::new()));
+        let cwd_state_for_osc7 = Arc::clone(&cwd_state);
+        let cwd_cb_for_osc7 = Arc::clone(&on_cwd_changed);
+
+        let output_cb: OutputCallback = Arc::new(move |bytes| {
+            if let Ok(mut parser) = osc7_parser.lock() {
+                let paths = parser.feed(&bytes);
+                for path in paths {
+                    let changed = cwd_state_for_osc7
+                        .lock()
+                        .map(|mut s| s.set_current(path.clone()))
+                        .unwrap_or(false);
+                    if changed {
+                        cwd_cb_for_osc7(out_id.clone(), path, "osc7");
+                    }
+                }
+            }
+            on_output(out_id.clone(), bytes);
+        });
         let disconnect_cb: DisconnectCallback =
             Arc::new(move |reason| on_disconnect(disc_id.clone(), reason));
 
-        let provider = SshProvider::connect(
-            &bookmark.host,
-            bookmark.port,
-            credential,
-            vault,
-            cols,
-            rows,
-            output_cb,
-            disconnect_cb,
-        )
-        .await?;
+        let provider = Arc::new(
+            SshProvider::connect(
+                &bookmark.host,
+                bookmark.port,
+                credential,
+                vault,
+                cols,
+                rows,
+                output_cb,
+                disconnect_cb,
+            )
+            .await?,
+        );
+
+        // Automatically initialize parallel SFTP subsystem; degrade silently if host doesn't support it
+        let sftp = match SftpClient::from_ssh_handle(&provider.ssh_handle()).await {
+            Ok(client) => {
+                let home = client.home_path().to_string();
+                if let Ok(mut state) = cwd_state.lock() {
+                    state.home_path = Some(home.clone());
+                    if state.current_path.is_none() {
+                        state.current_path = Some(home);
+                    }
+                }
+                Some(Arc::new(client))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    host = %bookmark.host,
+                    port = bookmark.port,
+                    "SFTP subsystem unavailable for SSH session (degrading gracefully): {err}"
+                );
+                None
+            }
+        };
+
+        let latest_telemetry = Arc::new(Mutex::new(None));
+        let latest_for_cb = Arc::clone(&latest_telemetry);
+        let telemetry_cb: TelemetryCallback = Arc::new(move |snapshot| {
+            if let Ok(mut guard) = latest_for_cb.lock() {
+                *guard = Some(snapshot.clone());
+            }
+            on_telemetry(snapshot);
+        });
+        let telemetry_handle = Some(spawn_telemetry_collector(
+            session_id.clone(),
+            Arc::clone(&provider),
+            telemetry_cb,
+        ));
 
         let info = ActiveSessionInfo {
             id: session_id.clone(),
@@ -215,27 +324,164 @@ impl SessionManager {
             host: bookmark.host.clone(),
             port: bookmark.port,
             status: SessionStatus::Connected,
-            // Regra inviolável: toda Sessão Ativa nasce com política OFF
+            // Inviolable rule: every Active Session starts with AI policy OFF
             ai_policy: AiAccessPolicy::Off,
         };
 
         let mut guard = self
             .sessions
             .lock()
-            .map_err(|_| AppError::Internal("Lock do SessionManager corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
         guard.insert(
             session_id,
             ManagedSession {
                 info: info.clone(),
-                provider: Arc::new(provider),
+                provider: Arc::clone(&provider) as Arc<dyn SessionProvider>,
+                ssh_provider: Some(provider),
+                sftp,
+                cwd_state,
+                cd_tracker: Mutex::new(CdHeuristicTracker::new()),
+                on_cwd_changed: Some(on_cwd_changed),
+                telemetry_handle,
+                latest_telemetry,
+            },
+        );
+        Ok(info)
+    }
+
+    pub async fn open_sftp_session(
+        &self,
+        bookmark: &SessionBookmark,
+        credential: ResolvedCredentialSecret,
+        vault: Arc<Mutex<VaultService>>,
+        on_disconnect: impl Fn(String, String) + Send + Sync + 'static,
+    ) -> AppResult<ActiveSessionInfo> {
+        let session_id = Uuid::new_v4().to_string();
+        let disc_id = session_id.clone();
+        let disconnect_cb: DisconnectCallback =
+            Arc::new(move |reason| on_disconnect(disc_id.clone(), reason));
+        let provider = Arc::new(
+            SshProvider::connect_sftp_only(
+                &bookmark.host,
+                bookmark.port,
+                credential,
+                vault,
+                disconnect_cb,
+            )
+            .await?,
+        );
+        let sftp = Arc::new(SftpClient::from_ssh_handle(&provider.ssh_handle()).await?);
+        let home = sftp.home_path().to_string();
+
+        let cwd_state = Arc::new(Mutex::new(SessionCwdState {
+            home_path: Some(home.clone()),
+            current_path: Some(home),
+            previous_path: None,
+        }));
+
+        let info = ActiveSessionInfo {
+            id: session_id.clone(),
+            bookmark_id: Some(bookmark.id.clone()),
+            label: bookmark.name.clone(),
+            protocol: ProtocolKind::Sftp,
+            host: bookmark.host.clone(),
+            port: bookmark.port,
+            status: SessionStatus::Connected,
+            ai_policy: AiAccessPolicy::Off,
+        };
+
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        guard.insert(
+            session_id,
+            ManagedSession {
+                info: info.clone(),
+                provider: Arc::clone(&provider) as Arc<dyn SessionProvider>,
+                ssh_provider: Some(provider),
+                sftp: Some(sftp),
+                cwd_state,
+                cd_tracker: Mutex::new(CdHeuristicTracker::new()),
+                on_cwd_changed: None,
+                telemetry_handle: None,
+                latest_telemetry: Arc::new(Mutex::new(None)),
             },
         );
         Ok(info)
     }
 
     pub fn write_input(&self, session_id: &str, data: &[u8]) -> AppResult<()> {
-        let provider = self.get_provider(session_id)?;
-        provider.write_input(data)
+        let (provider, heuristic_check) = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+            let session = guard.get(session_id).ok_or_else(|| {
+                AppError::NotFound(format!("Active session not found: {session_id}"))
+            })?;
+
+            let provider = Arc::clone(&session.provider);
+            let heuristic = if session.info.protocol == ProtocolKind::Ssh {
+                let target = session
+                    .cd_tracker
+                    .lock()
+                    .ok()
+                    .and_then(|mut t| t.feed_input(data));
+                match (
+                    target,
+                    session.sftp.as_ref(),
+                    session.on_cwd_changed.as_ref(),
+                ) {
+                    (Some(cd_target), Some(sftp), Some(cb)) => Some((
+                        cd_target,
+                        Arc::clone(sftp),
+                        Arc::clone(&session.cwd_state),
+                        Arc::clone(cb),
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (provider, heuristic)
+        };
+
+        provider.write_input(data)?;
+
+        if let Some((cd_target, sftp, cwd_state, on_cwd_changed)) = heuristic_check {
+            let sid = session_id.to_string();
+            let task = async move {
+                let candidate = {
+                    let Ok(state) = cwd_state.lock() else {
+                        return;
+                    };
+                    let home = state.home_path.as_deref().unwrap_or("/");
+                    let current = state.current_path.as_deref().unwrap_or(home);
+                    resolve_cd_target(&cd_target, current, state.previous_path.as_deref(), home)
+                };
+
+                let Some(candidate) = candidate else {
+                    return;
+                };
+
+                // Silently confirm via SFTP without touching the PTY
+                if let Ok(resolved) = sftp.canonicalize(&candidate).await {
+                    if sftp.is_dir(&resolved).await.unwrap_or(false) {
+                        let changed = cwd_state
+                            .lock()
+                            .map(|mut s| s.set_current(resolved.clone()))
+                            .unwrap_or(false);
+                        if changed {
+                            on_cwd_changed(sid, resolved, "heuristic");
+                        }
+                    }
+                }
+            };
+            tauri::async_runtime::spawn(task);
+        }
+
+        Ok(())
     }
 
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> AppResult<()> {
@@ -247,6 +493,9 @@ impl SessionManager {
         if let Ok(mut guard) = self.sessions.lock() {
             if let Some(session) = guard.get_mut(session_id) {
                 session.info.status = SessionStatus::Disconnected;
+                if let Some(ref handle) = session.telemetry_handle {
+                    handle.stop();
+                }
             }
         }
     }
@@ -255,30 +504,109 @@ impl SessionManager {
         let mut guard = self
             .sessions
             .lock()
-            .map_err(|_| AppError::Internal("Lock do SessionManager corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
         if let Some(session) = guard.remove(session_id) {
+            if let Some(ref handle) = session.telemetry_handle {
+                handle.stop();
+            }
             let _ = session.provider.close();
         }
         Ok(())
+    }
+
+    pub fn get_telemetry_snapshot(&self, session_id: &str) -> AppResult<Option<TelemetrySnapshot>> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        let session = guard
+            .get(session_id)
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))?;
+        let snap = session
+            .latest_telemetry
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(None);
+        Ok(snap)
     }
 
     pub fn list_sessions(&self) -> AppResult<Vec<ActiveSessionInfo>> {
         let guard = self
             .sessions
             .lock()
-            .map_err(|_| AppError::Internal("Lock do SessionManager corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
         Ok(guard.values().map(|s| s.info.clone()).collect())
+    }
+
+    pub fn get_sftp_client(&self, session_id: &str) -> AppResult<Arc<SftpClient>> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        let session = guard
+            .get(session_id)
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))?;
+        session.sftp.as_ref().map(Arc::clone).ok_or_else(|| {
+            AppError::Validation("SFTP is not available for this session".to_string())
+        })
+    }
+
+    pub fn get_sftp_status(&self, session_id: &str) -> AppResult<SftpSessionStatus> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        let session = guard
+            .get(session_id)
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))?;
+
+        let (current_path, home_path) = session
+            .cwd_state
+            .lock()
+            .map(|s| (s.current_path.clone(), s.home_path.clone()))
+            .unwrap_or((None, None));
+
+        Ok(SftpSessionStatus {
+            available: session.sftp.is_some(),
+            current_path,
+            home_path,
+        })
+    }
+
+    pub fn update_session_cwd(&self, session_id: &str, path: String) {
+        if let Ok(guard) = self.sessions.lock() {
+            if let Some(session) = guard.get(session_id) {
+                if let Ok(mut state) = session.cwd_state.lock() {
+                    let _ = state.set_current(path);
+                }
+            }
+        }
+    }
+
+    pub fn get_ssh_provider(&self, session_id: &str) -> AppResult<Arc<SshProvider>> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        let session = guard
+            .get(session_id)
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))?;
+        session
+            .ssh_provider
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| AppError::Validation("Session is not an SSH connection".to_string()))
     }
 
     fn get_provider(&self, session_id: &str) -> AppResult<Arc<dyn SessionProvider>> {
         let guard = self
             .sessions
             .lock()
-            .map_err(|_| AppError::Internal("Lock do SessionManager corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
         guard
             .get(session_id)
             .map(|s| Arc::clone(&s.provider))
-            .ok_or_else(|| AppError::NotFound(format!("Sessão ativa não encontrada: {session_id}")))
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))
     }
 }
 
@@ -291,7 +619,7 @@ mod tests {
         let manager = SessionManager::new();
         let info = manager
             .open_local_shell(
-                "Shell Local".to_string(),
+                "Local Shell".to_string(),
                 None,
                 80,
                 24,
@@ -304,13 +632,16 @@ mod tests {
         assert_eq!(info.status, SessionStatus::Connected);
         assert_eq!(manager.list_sessions().expect("list").len(), 1);
 
+        let sftp_status = manager.get_sftp_status(&info.id).expect("sftp status");
+        assert!(!sftp_status.available);
+
         manager.resize(&info.id, 120, 40).expect("resize");
         manager.close_session(&info.id).expect("close");
         assert!(manager.list_sessions().expect("list empty").is_empty());
     }
 
     #[tokio::test]
-    async fn open_bookmark_rejects_sftp_with_m2_notice() {
+    async fn open_bookmark_requires_credential_for_sftp_bookmarks() {
         use crate::vault::bookmarks::BookmarkInput;
         use crate::vault::crypto::Argon2Config;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -327,7 +658,7 @@ mod tests {
             .expect("create vault");
         let bm = vault
             .create_bookmark(BookmarkInput {
-                name: "Arquivos Prod".to_string(),
+                name: "Prod Files".to_string(),
                 folder: None,
                 protocol: ProtocolKind::Sftp,
                 host: "10.0.0.10".to_string(),
@@ -339,12 +670,21 @@ mod tests {
         let vault = Arc::new(Mutex::new(vault));
         let manager = SessionManager::new();
         let err = manager
-            .open_bookmark(vault, bm.id, 80, 24, |_id, _bytes| {}, |_id, _reason| {})
+            .open_bookmark(
+                vault,
+                bm.id,
+                80,
+                24,
+                |_id, _bytes| {},
+                |_id, _reason| {},
+                Arc::new(|_id, _path, _src| {}),
+                Arc::new(|_snap| {}),
+            )
             .await
-            .expect_err("sftp should not open ssh shell");
+            .expect_err("sftp bookmark without credential should fail validation");
 
         match err {
-            AppError::Validation(msg) => assert!(msg.contains("Milestone 2"), "unexpected: {msg}"),
+            AppError::Validation(msg) => assert!(msg.contains("Credential"), "unexpected: {msg}"),
             other => panic!("expected Validation error, got {other:?}"),
         }
 

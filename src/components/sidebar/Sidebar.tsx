@@ -6,6 +6,7 @@ import {
   Server,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { APP_SHORTCUTS } from "../../lib/shortcuts";
 
 export type SidebarTab = "sessions" | "sftp" | "macros";
 
@@ -25,9 +26,24 @@ const TABS: ReadonlyArray<{
   shortcut: string;
   icon: typeof Server;
 }> = [
-  { id: "sessions", label: "Sessões", shortcut: "Ctrl+1", icon: Server },
-  { id: "sftp", label: "SFTP", shortcut: "Ctrl+2", icon: FolderTree },
-  { id: "macros", label: "Macros", shortcut: "Ctrl+3", icon: Play },
+  {
+    id: "sessions",
+    label: "Sessões",
+    shortcut: APP_SHORTCUTS.sidebarSessions,
+    icon: Server,
+  },
+  {
+    id: "sftp",
+    label: "SFTP",
+    shortcut: APP_SHORTCUTS.sidebarSftp,
+    icon: FolderTree,
+  },
+  {
+    id: "macros",
+    label: "Macros",
+    shortcut: APP_SHORTCUTS.sidebarMacros,
+    icon: Play,
+  },
 ];
 
 export function Sidebar({
@@ -52,7 +68,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title="Expandir barra lateral (Ctrl+Shift+B)"
+          title={`Expandir barra lateral (${APP_SHORTCUTS.toggleSidebar})`}
           aria-label="Expandir barra lateral"
           className="rounded p-1.5 transition-colors hover:opacity-90"
           style={{ color: "var(--wc-fg-muted)" }}
@@ -138,7 +154,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title="Recolher barra lateral (Ctrl+Shift+B)"
+          title={`Recolher barra lateral (${APP_SHORTCUTS.toggleSidebar})`}
           aria-label="Recolher barra lateral"
           className="rounded p-1 transition-colors hover:opacity-90"
           style={{ color: "var(--wc-fg-muted)" }}

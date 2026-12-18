@@ -2,3 +2,6 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-dbg-in-tests = true
+disallowed-methods = [
+  { path = "tokio::runtime::Handle::try_current", reason = "Spawn async work directly with tokio::spawn from an async context or pass an explicit runtime handle." },
+]

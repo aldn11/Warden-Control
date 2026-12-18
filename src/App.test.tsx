@@ -14,7 +14,7 @@ describe("WC-001 Base Layout", () => {
     expect(screen.getByRole("tab", { name: "SFTP" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Macros" })).toBeInTheDocument();
     expect(screen.getByLabelText("Área de terminais")).toBeInTheDocument();
-    expect(screen.getByLabelText("Barra de telemetria")).toBeInTheDocument();
+    expect(screen.getByLabelText("Telemetry bar")).toBeInTheDocument();
   });
 
   it("switches sidebar tabs, ignores Ctrl+B (tmux), and collapses with Ctrl+Shift+B", async () => {

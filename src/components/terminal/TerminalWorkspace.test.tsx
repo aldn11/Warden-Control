@@ -67,4 +67,41 @@ describe("WC-006 TerminalWorkspace", () => {
     await user.click(screen.getByRole("button", { name: "Fechar aba Shell Local" }));
     expect(onClose).toHaveBeenCalledWith("s-2");
   });
+
+  it("renders a dedicated standalone SFTP view instead of a dead XtermPane for sftp tabs", async () => {
+    const user = userEvent.setup();
+    const onOpenSftpPanel = vi.fn();
+    const sftpTab: SessionTab = {
+      id: "s-sftp",
+      bookmarkId: "bm-sftp",
+      label: "Prod Files",
+      protocol: "sftp",
+      host: "files.internal",
+      port: 22,
+      status: "connected",
+      aiPolicy: "OFF",
+    };
+
+    render(
+      <TerminalWorkspace
+        tabs={[sftpTab]}
+        activeTabId="s-sftp"
+        activeTheme={TOKYO_NIGHT_THEME}
+        connectionError={null}
+        onOpenSftpPanel={onOpenSftpPanel}
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onReconnectTab={vi.fn()}
+        onNewLocalShell={vi.fn()}
+        onDismissError={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId("mock-xterm-s-sftp")).not.toBeInTheDocument();
+    expect(screen.getByTestId("sftp-session-view-s-sftp")).toBeInTheDocument();
+    expect(screen.getByText(/SFTP Session — Prod Files/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Open SFTP Panel/i }));
+    expect(onOpenSftpPanel).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1,11 +1,21 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { BookmarkModal } from "./components/sidebar/BookmarkModal";
+import { MacroModal } from "./components/sidebar/MacroModal";
+import { MacrosPanel } from "./components/sidebar/MacrosPanel";
+import type { MacroInput, MacroRecord } from "./components/sidebar/macroTypes";
+import { findMatchingMacro, matchAppShortcut } from "./lib/shortcuts";
 import { SessionsPanel } from "./components/sidebar/SessionsPanel";
+import { SftpPanel } from "./components/sidebar/SftpPanel";
 import { Sidebar, type SidebarTab } from "./components/sidebar/Sidebar";
 import type { BookmarkInput, SessionBookmark } from "./components/sidebar/types";
 import { useBookmarks } from "./components/sidebar/useBookmarks";
+import { useMacros } from "./components/sidebar/useMacros";
+import { useSftp } from "./components/sidebar/useSftp";
 import { TelemetryBar } from "./components/telemetry/TelemetryBar";
+import { useTelemetry } from "./components/telemetry/useTelemetry";
+import { HighlightRulesModal } from "./components/terminal/HighlightRulesModal";
 import { TerminalWorkspace } from "./components/terminal/TerminalWorkspace";
+import { useHighlightRules } from "./components/terminal/useHighlightRules";
 import { useSessions } from "./components/terminal/useSessions";
 import { CredentialsModal } from "./components/vault/CredentialsModal";
 import { useCredentials } from "./components/vault/useCredentials";
@@ -23,6 +33,13 @@ export function App() {
   const [vaultSettingsOpen, setVaultSettingsOpen] = useState(false);
   const [credentialsModalOpen, setCredentialsModalOpen] = useState(false);
   const [bookmarkModalOpen, setBookmarkModalOpen] = useState(false);
+  const [macroModalOpen, setMacroModalOpen] = useState(false);
+  const [editingMacro, setEditingMacro] = useState<MacroRecord | null>(null);
+  const [recordedSequenceDraft, setRecordedSequenceDraft] = useState("");
+  const [highlightModalOpen, setHighlightModalOpen] = useState(false);
+  const [highlightByTab, setHighlightByTab] = useState<Record<string, boolean>>(
+    {},
+  );
   const [editingBookmark, setEditingBookmark] =
     useState<SessionBookmark | null>(null);
 
@@ -36,41 +53,93 @@ export function App() {
   const vault = useVault();
   const credentialsStore = useCredentials(vault.status.unlocked);
   const bookmarksStore = useBookmarks(vault.status.unlocked);
+  const macrosStore = useMacros(vault.status.unlocked);
   const sessions = useSessions();
+  const highlightStore = useHighlightRules();
+
+  const anyModalOpen =
+    themeModalOpen ||
+    vaultSettingsOpen ||
+    credentialsModalOpen ||
+    bookmarkModalOpen ||
+    macroModalOpen ||
+    highlightModalOpen ||
+    !vault.status.unlocked;
+
+  const resolveActiveMacro = useCallback(
+    (event: KeyboardEvent): MacroRecord | undefined => {
+      if (anyModalOpen || !sessions.activeTabId) {
+        return undefined;
+      }
+      return findMatchingMacro(event, macrosStore.macros);
+    },
+    [anyModalOpen, sessions.activeTabId, macrosStore.macros],
+  );
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.altKey || event.metaKey) {
+      // Intercept user-configured macro shortcuts in capture phase before xterm.js handles them
+      const matchedMacro = resolveActiveMacro(event);
+      if (matchedMacro && sessions.activeTabId) {
+        event.preventDefault();
+        event.stopPropagation();
+        void macrosStore.executeMacro(matchedMacro, sessions.activeTabId);
         return;
       }
-      const key = event.key.toLowerCase();
-      if (key === "b" && event.shiftKey) {
-        event.preventDefault();
-        setSidebarCollapsed((prev) => !prev);
-      } else if (key === "1" && !event.shiftKey) {
-        event.preventDefault();
-        setActiveSidebarTab("sessions");
-        setSidebarCollapsed(false);
-      } else if (key === "2") {
-        event.preventDefault();
-        setActiveSidebarTab("sftp");
-        setSidebarCollapsed(false);
-      } else if (key === "3") {
-        event.preventDefault();
-        setActiveSidebarTab("macros");
-        setSidebarCollapsed(false);
-      } else if (key === ",") {
-        event.preventDefault();
-        setThemeModalOpen((prev) => !prev);
-      } else if (key === "t" && vault.status.unlocked) {
-        event.preventDefault();
-        void sessions.openLocalShell();
+
+      const action = matchAppShortcut(event);
+      if (!action) {
+        return;
+      }
+
+      switch (action) {
+        case "toggleSidebar":
+          event.preventDefault();
+          setSidebarCollapsed((prev) => !prev);
+          break;
+        case "sidebarSessions":
+          event.preventDefault();
+          setActiveSidebarTab("sessions");
+          setSidebarCollapsed(false);
+          break;
+        case "sidebarSftp":
+          event.preventDefault();
+          setActiveSidebarTab("sftp");
+          setSidebarCollapsed(false);
+          break;
+        case "sidebarMacros":
+          event.preventDefault();
+          setActiveSidebarTab("macros");
+          setSidebarCollapsed(false);
+          break;
+        case "openThemes":
+          event.preventDefault();
+          setThemeModalOpen((prev) => !prev);
+          break;
+        case "newLocalShell":
+          if (vault.status.unlocked) {
+            event.preventDefault();
+            void sessions.openLocalShell();
+          }
+          break;
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [vault.status.unlocked, sessions]);
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", handleKeyDown, { capture: true });
+  }, [vault.status.unlocked, sessions, macrosStore, resolveActiveMacro]);
+
+  const handleSaveMacro = async (
+    input: MacroInput,
+    editingId: string | null,
+  ) => {
+    if (editingId) {
+      await macrosStore.updateMacro(editingId, input);
+    } else {
+      await macrosStore.createMacro(input);
+    }
+  };
 
   const handleSaveBookmark = async (
     input: BookmarkInput,
@@ -85,6 +154,8 @@ export function App() {
 
   const activeSession =
     sessions.tabs.find((t) => t.id === sessions.activeTabId) ?? null;
+  const sftp = useSftp(activeSession);
+  const telemetry = useTelemetry(activeSession);
 
   return (
     <div
@@ -122,12 +193,77 @@ export function App() {
                 void bookmarksStore.deleteBookmark(id);
               }}
               onConnectBookmark={(bm) => {
+                if (bm.protocol === "sftp") {
+                  setActiveSidebarTab("sftp");
+                  setSidebarCollapsed(false);
+                }
                 void sessions.openBookmark(bm);
               }}
               onOpenLocalShell={() => {
                 void sessions.openLocalShell();
               }}
               onOpenCredentials={() => setCredentialsModalOpen(true)}
+            />
+          }
+          sftpContent={
+            <SftpPanel
+              isRemoteSession={sftp.isRemoteSession}
+              available={sftp.available}
+              currentPath={sftp.currentPath}
+              entries={sftp.entries}
+              loading={sftp.loading}
+              error={sftp.error}
+              followFolder={sftp.followFolder}
+              transfers={sftp.transfers}
+              lastDownloadNotice={sftp.lastDownloadNotice}
+              onToggleFollowFolder={sftp.toggleFollowFolder}
+              onNavigate={sftp.navigate}
+              onGoUp={sftp.goUp}
+              onRefresh={sftp.refresh}
+              onUploadFiles={sftp.uploadFiles}
+              onUploadLocalPaths={sftp.uploadLocalPaths}
+              onDownloadFile={sftp.downloadFile}
+              onCreateFolder={sftp.createFolder}
+              onCreateFile={sftp.createFile}
+              onRenameEntry={sftp.renameEntry}
+              onDeleteEntry={sftp.deleteEntry}
+              onReadFile={sftp.readFile}
+              onSaveFile={sftp.saveFile}
+              onClearTransfers={sftp.clearTransfers}
+              onClearDownloadNotice={sftp.clearDownloadNotice}
+            />
+          }
+          macrosContent={
+            <MacrosPanel
+              macros={macrosStore.macros}
+              isRecording={macrosStore.isRecording}
+              recordedLength={macrosStore.recordedBuffer.length}
+              hasActiveSession={activeSession !== null}
+              notice={macrosStore.lastExecutedNotice}
+              onNewMacro={() => {
+                setEditingMacro(null);
+                setRecordedSequenceDraft("");
+                setMacroModalOpen(true);
+              }}
+              onEditMacro={(macro) => {
+                setEditingMacro(macro);
+                setRecordedSequenceDraft("");
+                setMacroModalOpen(true);
+              }}
+              onDeleteMacro={(id) => {
+                void macrosStore.deleteMacro(id);
+              }}
+              onExecuteMacro={(macro) => {
+                void macrosStore.executeMacro(macro, sessions.activeTabId);
+              }}
+              onStartRecording={macrosStore.startRecording}
+              onStopRecording={() => {
+                const captured = macrosStore.stopRecording();
+                setEditingMacro(null);
+                setRecordedSequenceDraft(captured);
+                setMacroModalOpen(true);
+              }}
+              onClearNotice={macrosStore.clearNotice}
             />
           }
         />
@@ -137,6 +273,21 @@ export function App() {
             activeTabId={sessions.activeTabId}
             activeTheme={activeTheme}
             connectionError={sessions.connectionError}
+            highlightByTab={highlightByTab}
+            highlightRules={highlightStore.rules}
+            onToggleTabHighlight={(sessionId) =>
+              setHighlightByTab((prev) => ({
+                ...prev,
+                [sessionId]: !(prev[sessionId] ?? true),
+              }))
+            }
+            onOpenHighlightSettings={() => setHighlightModalOpen(true)}
+            onOpenSftpPanel={() => {
+              setActiveSidebarTab("sftp");
+              setSidebarCollapsed(false);
+            }}
+            matchesMacroShortcut={(ev) => resolveActiveMacro(ev) !== undefined}
+            onUserInput={(_sid, data) => macrosStore.appendRecordedInput(data)}
             onSelectTab={sessions.selectTab}
             onCloseTab={(id) => {
               void sessions.closeTab(id);
@@ -157,6 +308,7 @@ export function App() {
             ? `${activeSession.label} (${activeSession.host}:${activeSession.port})`
             : undefined
         }
+        telemetry={telemetry}
         activeThemeName={activeTheme.name}
         vaultUnlocked={vault.status.unlocked}
         onOpenThemeSelector={() => setThemeModalOpen(true)}
@@ -195,6 +347,23 @@ export function App() {
         credentials={credentialsStore.credentials}
         onSave={handleSaveBookmark}
         onClose={() => setBookmarkModalOpen(false)}
+      />
+      <MacroModal
+        open={macroModalOpen}
+        editingMacro={editingMacro}
+        initialSequence={recordedSequenceDraft}
+        existingMacros={macrosStore.macros}
+        onSave={handleSaveMacro}
+        onClose={() => setMacroModalOpen(false)}
+      />
+      <HighlightRulesModal
+        open={highlightModalOpen}
+        rules={highlightStore.rules}
+        onToggleRule={highlightStore.toggleRule}
+        onAddCustomRule={highlightStore.addCustomRule}
+        onDeleteRule={highlightStore.deleteRule}
+        onResetDefaults={highlightStore.resetDefaults}
+        onClose={() => setHighlightModalOpen(false)}
       />
     </div>
   );

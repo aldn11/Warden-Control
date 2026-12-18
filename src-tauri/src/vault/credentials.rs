@@ -4,7 +4,7 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 use crate::vault::VaultService;
@@ -403,24 +403,12 @@ impl VaultService {
         let auth_kind = CredentialAuthKind::from_db(&auth_kind_str)?;
 
         let decrypted_secret = match enc_secret {
-            Some(blob) => {
-                let bytes = self.decrypt_field(&blob)?;
-                Some(zeroizing_bytes_to_string(
-                    bytes,
-                    "Segredo UTF-8 inválido no cofre",
-                )?)
-            }
+            Some(blob) => Some(self.decrypt_string(&blob)?),
             None => None,
         };
 
         let passphrase = match enc_passphrase {
-            Some(blob) => {
-                let bytes = self.decrypt_field(&blob)?;
-                Some(zeroizing_bytes_to_string(
-                    bytes,
-                    "Passphrase UTF-8 inválida no cofre",
-                )?)
-            }
+            Some(blob) => Some(self.decrypt_string(&blob)?),
             None => None,
         };
 
@@ -439,19 +427,6 @@ impl VaultService {
             passphrase,
         })
     }
-}
-
-fn zeroizing_bytes_to_string(
-    mut bytes: Zeroizing<Vec<u8>>,
-    err_msg: &str,
-) -> AppResult<Zeroizing<String>> {
-    let raw = std::mem::take(&mut *bytes);
-    let text = String::from_utf8(raw).map_err(|err| {
-        let mut invalid = err.into_bytes();
-        invalid.zeroize();
-        AppError::Crypto(err_msg.to_string())
-    })?;
-    Ok(Zeroizing::new(text))
 }
 
 fn validate_credential_input(input: &CredentialInput, is_create: bool) -> AppResult<()> {

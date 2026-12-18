@@ -1,6 +1,7 @@
 pub mod bookmarks;
 pub mod credentials;
 pub mod crypto;
+pub mod macros;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{AppError, AppResult};
 use crate::vault::crypto::{
@@ -284,6 +285,17 @@ impl VaultService {
         decrypt_bytes(dek, blob)
     }
 
+    pub fn decrypt_string(&self, blob: &[u8]) -> AppResult<Zeroizing<String>> {
+        let mut decrypted = self.decrypt_field(blob)?;
+        let raw_bytes = std::mem::take(&mut *decrypted);
+        let text = String::from_utf8(raw_bytes).map_err(|err| {
+            let mut invalid = err.into_bytes();
+            invalid.zeroize();
+            AppError::Crypto("Invalid UTF-8 in decrypted vault field".to_string())
+        })?;
+        Ok(Zeroizing::new(text))
+    }
+
     pub fn verify_or_trust_host_key(
         &self,
         host: &str,
@@ -407,6 +419,15 @@ fn initialize_schema(conn: &Connection) -> AppResult<()> {
             fingerprint TEXT NOT NULL,
             created_at TEXT NOT NULL,
             PRIMARY KEY (host, port)
+        );
+
+        CREATE TABLE IF NOT EXISTS macros (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            encrypted_sequence BLOB NOT NULL,
+            shortcut TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         );
         ",
     )
@@ -537,6 +558,29 @@ mod tests {
             .verify_or_trust_host_key("10.0.0.5", 2222, "ssh-ed25519", "SHA256:bbb222")
             .expect("different port");
         assert_eq!(diff_port, HostKeyCheck::TrustedFirstUse);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn decrypt_string_roundtrips_utf8_and_rejects_invalid_bytes() {
+        let path = temp_vault_path("decrypt-string");
+        let mut vault = VaultService::with_config(path.clone(), Argon2Config::fast_for_tests());
+        vault
+            .create_vault(Zeroizing::new("utf8-pass-123".to_string()))
+            .expect("create vault");
+
+        let valid_blob = vault
+            .encrypt_field("secret-token-42".as_bytes())
+            .expect("encrypt valid");
+        let plain = vault.decrypt_string(&valid_blob).expect("decrypt valid");
+        assert_eq!(plain.as_str(), "secret-token-42");
+
+        let invalid_blob = vault
+            .encrypt_field(&[0xff, 0xfe, 0xfd])
+            .expect("encrypt invalid utf8");
+        let err = vault.decrypt_string(&invalid_blob);
+        assert!(matches!(err, Err(AppError::Crypto(_))));
 
         let _ = fs::remove_file(&path);
     }

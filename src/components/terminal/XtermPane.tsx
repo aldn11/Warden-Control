@@ -2,9 +2,15 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { safeInvoke, safeListen } from "../../lib/tauri";
 import { toXtermTheme, type ThemeDefinition } from "../../themes/tokens";
+import {
+  compileHighlightRules,
+  DEFAULT_HIGHLIGHT_RULES,
+  SemanticHighlightStream,
+  type HighlightRule,
+} from "./semanticHighlight";
 import type { TerminalOutputPayload } from "./types";
 
 const TERMINAL_OUTPUT_EVENT = "terminal-output";
@@ -13,12 +19,36 @@ interface XtermPaneProps {
   sessionId: string;
   active: boolean;
   theme: ThemeDefinition;
+  highlightEnabled?: boolean;
+  highlightRules?: ReadonlyArray<HighlightRule>;
+  matchesMacroShortcut?: (event: KeyboardEvent) => boolean;
+  onUserInput?: (data: string) => void;
 }
 
-export function XtermPane({ sessionId, active, theme }: XtermPaneProps) {
+export function XtermPane({
+  sessionId,
+  active,
+  theme,
+  highlightEnabled = true,
+  highlightRules = DEFAULT_HIGHLIGHT_RULES,
+  matchesMacroShortcut,
+  onUserInput,
+}: XtermPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
+  const compiledRules = useMemo(
+    () => compileHighlightRules(highlightRules),
+    [highlightRules],
+  );
+  const highlightEnabledRef = useRef(highlightEnabled);
+  highlightEnabledRef.current = highlightEnabled;
+  const compiledRulesRef = useRef(compiledRules);
+  compiledRulesRef.current = compiledRules;
+  const onUserInputRef = useRef(onUserInput);
+  onUserInputRef.current = onUserInput;
+  const matchesMacroShortcutRef = useRef(matchesMacroShortcut);
+  matchesMacroShortcutRef.current = matchesMacroShortcut;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -44,9 +74,15 @@ export function XtermPane({ sessionId, active, theme }: XtermPaneProps) {
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
 
-    // Wayland clipboard shortcuts (Ctrl+Shift+C / Ctrl+Shift+V)
+    // Wayland clipboard shortcuts (Ctrl+Shift+C / Ctrl+Shift+V) + macro shortcut guard
     terminal.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown" || !event.ctrlKey || !event.shiftKey) {
+      if (event.type !== "keydown") {
+        return true;
+      }
+      if (matchesMacroShortcutRef.current?.(event)) {
+        return false;
+      }
+      if (!event.ctrlKey || !event.shiftKey) {
         return true;
       }
       const key = event.key.toLowerCase();
@@ -74,6 +110,7 @@ export function XtermPane({ sessionId, active, theme }: XtermPaneProps) {
     });
 
     const inputDisposable = terminal.onData((data) => {
+      onUserInputRef.current?.(data);
       void safeInvoke<void>("session_write_input", { sessionId, data });
     });
 
@@ -100,14 +137,44 @@ export function XtermPane({ sessionId, active, theme }: XtermPaneProps) {
         : null;
     resizeObserver?.observe(container);
 
-    // Direct stream listener -> terminal.write(...) (NEVER through React useState)
+    // Direct stream listener -> semantic highlight -> terminal.write(...) (NEVER through React useState)
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const highlighter = new SemanticHighlightStream();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void safeListen<TerminalOutputPayload>(TERMINAL_OUTPUT_EVENT, (payload) => {
       if (disposed || payload.sessionId !== sessionId) {
         return;
       }
-      terminal.write(new Uint8Array(payload.bytes));
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      const chunk = decoder.decode(new Uint8Array(payload.bytes), {
+        stream: true,
+      });
+      const processed = highlighter.process(
+        chunk,
+        compiledRulesRef.current,
+        highlightEnabledRef.current,
+      );
+      if (processed) {
+        terminal.write(processed);
+      }
+      if (highlighter.hasPendingLine()) {
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          if (disposed) return;
+          const flushed = highlighter.flush(
+            compiledRulesRef.current,
+            highlightEnabledRef.current,
+          );
+          if (flushed) {
+            terminal.write(flushed);
+          }
+        }, 16);
+      }
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -118,6 +185,10 @@ export function XtermPane({ sessionId, active, theme }: XtermPaneProps) {
 
     return () => {
       disposed = true;
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
       unlisten?.();
       resizeObserver?.disconnect();
       inputDisposable.dispose();

@@ -1,9 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  isDevBrowserMockEnabled,
-  isTauriRuntime,
-  safeInvoke,
-} from "../../lib/tauri";
+import { invokeOrDevMock, isDevBrowserMockEnabled } from "../../lib/tauri";
 import type { VaultStatus } from "./types";
 
 const LOCKED_VAULT_STATUS: VaultStatus = {
@@ -20,9 +16,6 @@ const DEV_BROWSER_VAULT: VaultStatus = {
   vaultPath: "memory://browser-dev",
 };
 
-const TAURI_UNAVAILABLE_ERROR =
-  "Ponte Tauri indisponível. Não é possível acessar o Cofre com segurança fora do aplicativo desktop.";
-
 function extractErrorMessage(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const msg = (err as { message: unknown }).message;
@@ -33,36 +26,27 @@ function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) {
     return err.message;
   }
-  return "Erro inesperado no Cofre";
+  return "Unexpected Vault error";
 }
 
 export function useVault() {
   const [status, setStatus] = useState<VaultStatus>(() =>
     isDevBrowserMockEnabled() ? DEV_BROWSER_VAULT : LOCKED_VAULT_STATUS,
   );
-  const [loading, setLoading] = useState<boolean>(isTauriRuntime());
-  const [error, setError] = useState<string | null>(() =>
-    !isTauriRuntime() && !isDevBrowserMockEnabled()
-      ? TAURI_UNAVAILABLE_ERROR
-      : null,
-  );
+  const [loading, setLoading] = useState<boolean>(!isDevBrowserMockEnabled());
+  const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      if (!isDevBrowserMockEnabled()) {
-        setStatus(LOCKED_VAULT_STATUS);
-        setError(TAURI_UNAVAILABLE_ERROR);
-      }
-      setLoading(false);
-      return;
-    }
     try {
-      const next = await safeInvoke<VaultStatus>("vault_status");
-      if (next) {
-        setStatus(next);
-      }
+      const next = await invokeOrDevMock<VaultStatus>(
+        "vault_status",
+        undefined,
+        () => DEV_BROWSER_VAULT,
+      );
+      setStatus(next);
       setError(null);
     } catch (err) {
+      setStatus(LOCKED_VAULT_STATUS);
       setError(extractErrorMessage(err));
     } finally {
       setLoading(false);
@@ -74,15 +58,17 @@ export function useVault() {
   }, [refresh]);
 
   const lockVault = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      setStatus((prev) => ({ ...prev, unlocked: false }));
-      return;
-    }
-    const next = await safeInvoke<VaultStatus>("vault_lock");
-    if (next) {
+    try {
+      const next = await invokeOrDevMock<VaultStatus>(
+        "vault_lock",
+        undefined,
+        () => ({ ...status, unlocked: false }),
+      );
       setStatus(next);
+    } catch {
+      setStatus((prev) => ({ ...prev, unlocked: false }));
     }
-  }, []);
+  }, [status]);
 
   // Optional inactivity auto-lock (disabled by default when autoLockMinutes === null)
   useEffect(() => {
@@ -110,89 +96,71 @@ export function useVault() {
     };
   }, [status.unlocked, status.autoLockMinutes, lockVault]);
 
-  const createVault = useCallback(async (masterPassword: string) => {
-    setError(null);
-    if (!isTauriRuntime()) {
-      if (isDevBrowserMockEnabled()) {
-        setStatus((prev) => ({ ...prev, initialized: true, unlocked: true }));
-        return true;
-      }
-      setError(TAURI_UNAVAILABLE_ERROR);
-      return false;
-    }
-    try {
-      const next = await safeInvoke<VaultStatus>("vault_create", {
-        masterPassword,
-      });
-      if (next) {
+  const createVault = useCallback(
+    async (masterPassword: string) => {
+      setError(null);
+      try {
+        const next = await invokeOrDevMock<VaultStatus>(
+          "vault_create",
+          { masterPassword },
+          () => ({ ...status, initialized: true, unlocked: true }),
+        );
         setStatus(next);
+        return true;
+      } catch (err) {
+        setError(extractErrorMessage(err));
+        return false;
       }
-      return true;
-    } catch (err) {
-      setError(extractErrorMessage(err));
-      return false;
-    }
-  }, []);
+    },
+    [status],
+  );
 
-  const unlockVault = useCallback(async (masterPassword: string) => {
-    setError(null);
-    if (!isTauriRuntime()) {
-      if (isDevBrowserMockEnabled()) {
-        setStatus((prev) => ({ ...prev, unlocked: true }));
-        return true;
-      }
-      setError(TAURI_UNAVAILABLE_ERROR);
-      return false;
-    }
-    try {
-      const next = await safeInvoke<VaultStatus>("vault_unlock", {
-        masterPassword,
-      });
-      if (next) {
+  const unlockVault = useCallback(
+    async (masterPassword: string) => {
+      setError(null);
+      try {
+        const next = await invokeOrDevMock<VaultStatus>(
+          "vault_unlock",
+          { masterPassword },
+          () => ({ ...status, unlocked: true }),
+        );
         setStatus(next);
+        return true;
+      } catch (err) {
+        setError(extractErrorMessage(err));
+        return false;
       }
-      return true;
-    } catch (err) {
-      setError(extractErrorMessage(err));
-      return false;
-    }
-  }, []);
+    },
+    [status],
+  );
 
-  const setAutoLockMinutes = useCallback(async (minutes: number | null) => {
-    setError(null);
-    if (!isTauriRuntime()) {
-      if (isDevBrowserMockEnabled()) {
-        setStatus((prev) => ({ ...prev, autoLockMinutes: minutes }));
-        return true;
-      }
-      setError(TAURI_UNAVAILABLE_ERROR);
-      return false;
-    }
-    try {
-      const next = await safeInvoke<VaultStatus>("vault_set_auto_lock", {
-        minutes,
-      });
-      if (next) {
+  const setAutoLockMinutes = useCallback(
+    async (minutes: number | null) => {
+      setError(null);
+      try {
+        const next = await invokeOrDevMock<VaultStatus>(
+          "vault_set_auto_lock",
+          { minutes },
+          () => ({ ...status, autoLockMinutes: minutes }),
+        );
         setStatus(next);
+        return true;
+      } catch (err) {
+        setError(extractErrorMessage(err));
+        return false;
       }
-      return true;
-    } catch (err) {
-      setError(extractErrorMessage(err));
-      return false;
-    }
-  }, []);
+    },
+    [status],
+  );
 
   const exportBackup = useCallback(async (destination: string) => {
     setError(null);
-    if (!isTauriRuntime()) {
-      if (isDevBrowserMockEnabled()) {
-        return true;
-      }
-      setError(TAURI_UNAVAILABLE_ERROR);
-      return false;
-    }
     try {
-      await safeInvoke<void>("vault_export_backup", { destination });
+      await invokeOrDevMock<void>(
+        "vault_export_backup",
+        { destination },
+        () => undefined,
+      );
       return true;
     } catch (err) {
       setError(extractErrorMessage(err));
@@ -200,29 +168,24 @@ export function useVault() {
     }
   }, []);
 
-  const importBackup = useCallback(async (source: string) => {
-    setError(null);
-    if (!isTauriRuntime()) {
-      if (isDevBrowserMockEnabled()) {
-        setStatus((prev) => ({ ...prev, initialized: true, unlocked: false }));
-        return true;
-      }
-      setError(TAURI_UNAVAILABLE_ERROR);
-      return false;
-    }
-    try {
-      const next = await safeInvoke<VaultStatus>("vault_import_backup", {
-        source,
-      });
-      if (next) {
+  const importBackup = useCallback(
+    async (source: string) => {
+      setError(null);
+      try {
+        const next = await invokeOrDevMock<VaultStatus>(
+          "vault_import_backup",
+          { source },
+          () => ({ ...status, initialized: true, unlocked: false }),
+        );
         setStatus(next);
+        return true;
+      } catch (err) {
+        setError(extractErrorMessage(err));
+        return false;
       }
-      return true;
-    } catch (err) {
-      setError(extractErrorMessage(err));
-      return false;
-    }
-  }, []);
+    },
+    [status],
+  );
 
   return {
     status,

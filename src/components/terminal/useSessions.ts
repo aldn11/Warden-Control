@@ -1,10 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  isDevBrowserMockEnabled,
-  isTauriRuntime,
-  safeInvoke,
-  safeListen,
-} from "../../lib/tauri";
+import { invokeOrDevMock, safeInvoke, safeListen } from "../../lib/tauri";
 import type { SessionBookmark } from "../sidebar/types";
 import type {
   ActiveSessionInfo,
@@ -20,7 +15,7 @@ function extractError(err: unknown): string {
     if (typeof msg === "string") return msg;
   }
   if (err instanceof Error) return err.message;
-  return "Erro de conexão";
+  return "Connection error";
 }
 
 export function useSessions() {
@@ -58,43 +53,29 @@ export function useSessions() {
     };
   }, []);
 
-  const openLocalShell = useCallback(async (label = "Shell Local") => {
+  const openLocalShell = useCallback(async (label = "Local Shell") => {
     setConnectionError(null);
-    if (!isTauriRuntime()) {
-      if (!isDevBrowserMockEnabled()) {
-        setConnectionError(
-          "Ponte Tauri indisponível para abrir sessões de terminal.",
-        );
-        return null;
-      }
-      const fake: SessionTab = {
-        id: crypto.randomUUID(),
-        bookmarkId: null,
-        label,
-        protocol: "shell",
-        host: "localhost",
-        port: 0,
-        status: "connected",
-        aiPolicy: "OFF",
-      };
-      setTabs((prev) => [...prev, fake]);
-      setActiveTabId(fake.id);
-      return fake;
-    }
-
     try {
-      const info = await safeInvoke<ActiveSessionInfo>(
+      const info = await invokeOrDevMock<ActiveSessionInfo>(
         "session_open_local_shell",
         {
           label,
           cols: 100,
           rows: 30,
         },
+        () => ({
+          id: crypto.randomUUID(),
+          bookmarkId: null,
+          label,
+          protocol: "shell",
+          host: "localhost",
+          port: 0,
+          status: "connected",
+          aiPolicy: "OFF",
+        }),
       );
-      if (info) {
-        setTabs((prev) => [...prev, info]);
-        setActiveTabId(info.id);
-      }
+      setTabs((prev) => [...prev, info]);
+      setActiveTabId(info.id);
       return info;
     } catch (err) {
       setConnectionError(extractError(err));
@@ -104,41 +85,27 @@ export function useSessions() {
 
   const openBookmark = useCallback(async (bookmark: SessionBookmark) => {
     setConnectionError(null);
-    if (!isTauriRuntime()) {
-      if (!isDevBrowserMockEnabled()) {
-        setConnectionError(
-          "Ponte Tauri indisponível para abrir sessões remotas.",
-        );
-        return null;
-      }
-      const fake: SessionTab = {
-        id: crypto.randomUUID(),
-        bookmarkId: bookmark.id,
-        label: bookmark.name,
-        protocol: bookmark.protocol,
-        host: bookmark.host,
-        port: bookmark.port,
-        status: "connected",
-        aiPolicy: "OFF",
-      };
-      setTabs((prev) => [...prev, fake]);
-      setActiveTabId(fake.id);
-      return fake;
-    }
-
     try {
-      const info = await safeInvoke<ActiveSessionInfo>(
+      const info = await invokeOrDevMock<ActiveSessionInfo>(
         "session_open_bookmark",
         {
           bookmarkId: bookmark.id,
           cols: 100,
           rows: 30,
         },
+        () => ({
+          id: crypto.randomUUID(),
+          bookmarkId: bookmark.id,
+          label: bookmark.name,
+          protocol: bookmark.protocol,
+          host: bookmark.host,
+          port: bookmark.port,
+          status: "connected",
+          aiPolicy: "OFF",
+        }),
       );
-      if (info) {
-        setTabs((prev) => [...prev, info]);
-        setActiveTabId(info.id);
-      }
+      setTabs((prev) => [...prev, info]);
+      setActiveTabId(info.id);
       return info;
     } catch (err) {
       setConnectionError(extractError(err));
@@ -148,12 +115,10 @@ export function useSessions() {
 
   const closeTab = useCallback(
     async (sessionId: string) => {
-      if (isTauriRuntime()) {
-        try {
-          await safeInvoke<void>("session_close", { sessionId });
-        } catch {
-          // Session may already be closed
-        }
+      try {
+        await safeInvoke<void>("session_close", { sessionId });
+      } catch {
+        // Session may already be closed
       }
       setTabs((prev) => {
         const next = prev.filter((t) => t.id !== sessionId);

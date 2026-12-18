@@ -1,5 +1,19 @@
-import { Plus, RefreshCw, Server, Terminal, X } from "lucide-react";
+import {
+  FolderTree,
+  Plus,
+  RefreshCw,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
+  Terminal,
+  X,
+} from "lucide-react";
+import { APP_SHORTCUTS } from "../../lib/shortcuts";
 import type { ThemeDefinition } from "../../themes/tokens";
+import {
+  DEFAULT_HIGHLIGHT_RULES,
+  type HighlightRule,
+} from "./semanticHighlight";
 import type { SessionTab } from "./types";
 import { XtermPane } from "./XtermPane";
 
@@ -8,6 +22,13 @@ interface TerminalWorkspaceProps {
   activeTabId: string | null;
   activeTheme: ThemeDefinition;
   connectionError: string | null;
+  highlightByTab?: Record<string, boolean>;
+  highlightRules?: ReadonlyArray<HighlightRule>;
+  onToggleTabHighlight?: (sessionId: string) => void;
+  onOpenHighlightSettings?: () => void;
+  onOpenSftpPanel?: () => void;
+  matchesMacroShortcut?: (event: KeyboardEvent) => boolean;
+  onUserInput?: (sessionId: string, data: string) => void;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onReconnectTab: (tab: SessionTab) => void;
@@ -20,6 +41,13 @@ export function TerminalWorkspace({
   activeTabId,
   activeTheme,
   connectionError,
+  highlightByTab = {},
+  highlightRules = DEFAULT_HIGHLIGHT_RULES,
+  onToggleTabHighlight,
+  onOpenHighlightSettings,
+  onOpenSftpPanel,
+  matchesMacroShortcut,
+  onUserInput,
   onSelectTab,
   onCloseTab,
   onReconnectTab,
@@ -27,6 +55,9 @@ export function TerminalWorkspace({
   onDismissError,
 }: TerminalWorkspaceProps) {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
+  const activeHighlightEnabled = activeTab
+    ? (highlightByTab[activeTab.id] ?? true)
+    : true;
 
   return (
     <section
@@ -70,6 +101,8 @@ export function TerminalWorkspace({
                 />
                 {tab.protocol === "shell" ? (
                   <Terminal className="h-3 w-3 shrink-0" />
+                ) : tab.protocol === "sftp" ? (
+                  <FolderTree className="h-3 w-3 shrink-0" />
                 ) : (
                   <Server className="h-3 w-3 shrink-0" />
                 )}
@@ -93,13 +126,53 @@ export function TerminalWorkspace({
         <button
           type="button"
           onClick={onNewLocalShell}
-          title="Nova aba Shell Local (Ctrl+T)"
+          title={`Nova aba Shell Local (${APP_SHORTCUTS.newLocalShell})`}
           aria-label="Nova aba Shell Local"
           className="rounded p-1 hover:opacity-80"
           style={{ color: "var(--wc-fg-muted)" }}
         >
           <Plus className="h-3.5 w-3.5" />
         </button>
+
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {activeTab && activeTab.protocol !== "sftp" && onToggleTabHighlight && (
+            <button
+              type="button"
+              onClick={() => onToggleTabHighlight(activeTab.id)}
+              aria-pressed={activeHighlightEnabled}
+              title={
+                activeHighlightEnabled
+                  ? "Semantic Highlight: ON (click to disable)"
+                  : "Semantic Highlight: OFF (click to enable)"
+              }
+              aria-label="Toggle semantic highlight"
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors"
+              style={{
+                backgroundColor: activeHighlightEnabled
+                  ? "var(--wc-bg-surface)"
+                  : "transparent",
+                color: activeHighlightEnabled
+                  ? "var(--wc-accent)"
+                  : "var(--wc-fg-muted)",
+              }}
+            >
+              <Sparkles className="h-3 w-3" />
+              <span>{activeHighlightEnabled ? "Highlight ON" : "Highlight OFF"}</span>
+            </button>
+          )}
+          {onOpenHighlightSettings && (
+            <button
+              type="button"
+              onClick={onOpenHighlightSettings}
+              title="Configure highlight rules"
+              aria-label="Configure highlight rules"
+              className="rounded p-1 hover:opacity-80"
+              style={{ color: "var(--wc-fg-muted)" }}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {connectionError && (
@@ -185,22 +258,81 @@ export function TerminalWorkspace({
             className="flex flex-wrap items-center justify-center gap-3 text-[11px]"
             style={{ color: "var(--wc-fg-muted)" }}
           >
-            <span>Ctrl+B: Barra lateral</span>
+            <span>{APP_SHORTCUTS.toggleSidebar}: Barra lateral</span>
             <span>Ctrl+1/2/3: Abas laterais</span>
-            <span>Ctrl+T: Novo Shell Local</span>
-            <span>Ctrl+,: Temas</span>
+            <span>{APP_SHORTCUTS.newLocalShell}: Novo Shell Local</span>
+            <span>{APP_SHORTCUTS.openThemes}: Temas</span>
           </div>
         </div>
       ) : (
         <div className="relative min-h-0 flex-1 overflow-hidden">
-          {tabs.map((tab) => (
-            <XtermPane
-              key={tab.id}
-              sessionId={tab.id}
-              active={tab.id === activeTabId}
-              theme={activeTheme}
-            />
-          ))}
+          {tabs.map((tab) =>
+            tab.protocol === "sftp" ? (
+              <div
+                key={tab.id}
+                data-testid={`sftp-session-view-${tab.id}`}
+                className={
+                  tab.id === activeTabId
+                    ? "flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center"
+                    : "hidden"
+                }
+                style={{ backgroundColor: "var(--wc-bg)" }}
+              >
+                <FolderTree
+                  className="h-10 w-10 opacity-60"
+                  style={{ color: "var(--wc-accent)" }}
+                />
+                <div className="space-y-1">
+                  <h2
+                    className="text-sm font-semibold"
+                    style={{ color: "var(--wc-fg)" }}
+                  >
+                    SFTP Session — {tab.label}
+                  </h2>
+                  <p
+                    className="font-mono text-xs"
+                    style={{ color: "var(--wc-fg-muted)" }}
+                  >
+                    {tab.host}:{tab.port}
+                  </p>
+                  <p
+                    className="text-xs"
+                    style={{ color: "var(--wc-fg-muted)" }}
+                  >
+                    Standalone SFTP sessions do not open a remote PTY. Browse,
+                    upload, and edit files using the SFTP panel in the sidebar.
+                  </p>
+                </div>
+                {onOpenSftpPanel && (
+                  <button
+                    type="button"
+                    onClick={onOpenSftpPanel}
+                    className="flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold"
+                    style={{
+                      backgroundColor: "var(--wc-accent)",
+                      color: "var(--wc-accent-fg)",
+                    }}
+                  >
+                    <FolderTree className="h-3.5 w-3.5" />
+                    <span>Open SFTP Panel</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <XtermPane
+                key={tab.id}
+                sessionId={tab.id}
+                active={tab.id === activeTabId}
+                theme={activeTheme}
+                highlightEnabled={highlightByTab[tab.id] ?? true}
+                highlightRules={highlightRules}
+                matchesMacroShortcut={matchesMacroShortcut}
+                onUserInput={
+                  onUserInput ? (data) => onUserInput(tab.id, data) : undefined
+                }
+              />
+            ),
+          )}
         </div>
       )}
     </section>

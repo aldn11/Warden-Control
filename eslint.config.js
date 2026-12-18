@@ -22,4 +22,23 @@ export default tseslint.config(
       "no-console": "error",
     },
   },
+  {
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["src/lib/tauri.ts", "src/lib/tauri.test.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["**/lib/tauri"],
+              importNames: ["isTauriRuntime"],
+              message:
+                "Use invokeOrDevMock, safeInvoke, safeListen, or safeOnDragDropEvent from src/lib/tauri.ts instead of calling isTauriRuntime directly.",
+            },
+          ],
+        },
+      ],
+    },
+  },
 );

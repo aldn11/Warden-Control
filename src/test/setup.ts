@@ -27,3 +27,10 @@ Object.defineProperty(globalThis, "localStorage", {
   value: memoryStorage,
   configurable: true,
 });
+
+if (typeof HTMLCanvasElement !== "undefined") {
+  Object.defineProperty(HTMLCanvasElement.prototype, "getContext", {
+    value: () => null,
+    configurable: true,
+  });
+}

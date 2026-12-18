@@ -1,9 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  isDevBrowserMockEnabled,
-  isTauriRuntime,
-  safeInvoke,
-} from "../../lib/tauri";
+import { invokeOrDevMock, safeInvoke } from "../../lib/tauri";
 import {
   DEFAULT_PROTOCOL_CATALOG,
   type BookmarkInput,
@@ -31,9 +27,6 @@ export function useBookmarks(vaultUnlocked: boolean) {
       setBookmarks([]);
       return;
     }
-    if (!isTauriRuntime()) {
-      return;
-    }
     const list = await safeInvoke<SessionBookmark[]>("bookmarks_list");
     if (list) {
       setBookmarks(list);
@@ -46,29 +39,31 @@ export function useBookmarks(vaultUnlocked: boolean) {
 
   const createBookmark = useCallback(
     async (input: BookmarkInput) => {
-      if (!isTauriRuntime()) {
-        if (!isDevBrowserMockEnabled()) {
-          throw new Error("Ponte Tauri indisponível para salvar bookmarks.");
-        }
-        const now = new Date().toISOString();
-        const created: SessionBookmark = {
-          id: crypto.randomUUID(),
-          name: input.name.trim(),
-          folder: input.folder?.trim() || null,
-          protocol: input.protocol,
-          host: input.host.trim(),
-          port: input.port,
-          credentialId: input.credentialId || null,
-          createdAt: now,
-          updatedAt: now,
-        };
-        setBookmarks((prev) => [...prev, created]);
-        return created;
+      let createdViaMock = false;
+      const created = await invokeOrDevMock<SessionBookmark>(
+        "bookmarks_create",
+        { input },
+        () => {
+          createdViaMock = true;
+          const now = new Date().toISOString();
+          const mockBookmark: SessionBookmark = {
+            id: crypto.randomUUID(),
+            name: input.name.trim(),
+            folder: input.folder?.trim() || null,
+            protocol: input.protocol,
+            host: input.host.trim(),
+            port: input.port,
+            credentialId: input.credentialId || null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          setBookmarks((prev) => [...prev, mockBookmark]);
+          return mockBookmark;
+        },
+      );
+      if (!createdViaMock) {
+        await refresh();
       }
-      const created = await safeInvoke<SessionBookmark>("bookmarks_create", {
-        input,
-      });
-      await refresh();
       return created;
     },
     [refresh],
@@ -76,46 +71,48 @@ export function useBookmarks(vaultUnlocked: boolean) {
 
   const updateBookmark = useCallback(
     async (id: string, input: BookmarkInput) => {
-      if (!isTauriRuntime()) {
-        if (!isDevBrowserMockEnabled()) {
-          throw new Error("Ponte Tauri indisponível para atualizar bookmarks.");
-        }
-        const now = new Date().toISOString();
-        setBookmarks((prev) =>
-          prev.map((bm) =>
-            bm.id === id
-              ? {
-                  ...bm,
-                  name: input.name.trim(),
-                  folder: input.folder?.trim() || null,
-                  protocol: input.protocol,
-                  host: input.host.trim(),
-                  port: input.port,
-                  credentialId: input.credentialId || null,
-                  updatedAt: now,
-                }
-              : bm,
-          ),
-        );
-        return;
+      let updatedViaMock = false;
+      await invokeOrDevMock<SessionBookmark | void>(
+        "bookmarks_update",
+        { id, input },
+        () => {
+          updatedViaMock = true;
+          const now = new Date().toISOString();
+          setBookmarks((prev) =>
+            prev.map((bm) =>
+              bm.id === id
+                ? {
+                    ...bm,
+                    name: input.name.trim(),
+                    folder: input.folder?.trim() || null,
+                    protocol: input.protocol,
+                    host: input.host.trim(),
+                    port: input.port,
+                    credentialId: input.credentialId || null,
+                    updatedAt: now,
+                  }
+                : bm,
+            ),
+          );
+        },
+      );
+      if (!updatedViaMock) {
+        await refresh();
       }
-      await safeInvoke<SessionBookmark>("bookmarks_update", { id, input });
-      await refresh();
     },
     [refresh],
   );
 
   const deleteBookmark = useCallback(
     async (id: string) => {
-      if (!isTauriRuntime()) {
-        if (!isDevBrowserMockEnabled()) {
-          throw new Error("Ponte Tauri indisponível para excluir bookmarks.");
-        }
+      let deletedViaMock = false;
+      await invokeOrDevMock<void>("bookmarks_delete", { id }, () => {
+        deletedViaMock = true;
         setBookmarks((prev) => prev.filter((bm) => bm.id !== id));
-        return;
+      });
+      if (!deletedViaMock) {
+        await refresh();
       }
-      await safeInvoke<void>("bookmarks_delete", { id });
-      await refresh();
     },
     [refresh],
   );

@@ -1,5 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
+
+export type { DragDropEvent };
 
 export function isTauriRuntime(): boolean {
   return (
@@ -10,6 +13,22 @@ export function isTauriRuntime(): boolean {
 
 export function isDevBrowserMockEnabled(): boolean {
   return import.meta.env.DEV && !isTauriRuntime();
+}
+
+export async function invokeOrDevMock<T>(
+  command: string,
+  args: Record<string, unknown> | undefined,
+  devMock: () => T | Promise<T>,
+): Promise<T> {
+  if (isTauriRuntime()) {
+    return invoke<T>(command, args);
+  }
+  if (isDevBrowserMockEnabled()) {
+    return await devMock();
+  }
+  throw new Error(
+    `Tauri IPC bridge unavailable for command "${command}". Run Warden Control as a desktop application.`,
+  );
 }
 
 export async function safeInvoke<T>(
@@ -30,4 +49,13 @@ export async function safeListen<T>(
     return () => {};
   }
   return listen<T>(event, (ev) => handler(ev.payload));
+}
+
+export async function safeOnDragDropEvent(
+  handler: (event: DragDropEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return getCurrentWebview().onDragDropEvent((ev) => handler(ev.payload));
 }

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,17 +14,27 @@ use crate::providers::{ProtocolKind, SessionProvider};
 use crate::vault::credentials::{CredentialAuthKind, ResolvedCredentialSecret};
 use crate::vault::{HostKeyCheck, VaultService};
 
-struct SshClientHandler {
+pub(crate) struct SshClientHandler {
     host: String,
     port: u16,
     vault: Arc<Mutex<VaultService>>,
     host_key_error: Arc<Mutex<Option<String>>>,
+    on_disconnect: Option<DisconnectCallback>,
+    disconnect_notified: Arc<AtomicBool>,
 }
 
 impl SshClientHandler {
     fn record_error(&self, message: String) {
         if let Ok(mut guard) = self.host_key_error.lock() {
             *guard = Some(message);
+        }
+    }
+
+    fn notify_disconnect_once(&self, reason: String) {
+        if let Some(ref cb) = self.on_disconnect {
+            if !self.disconnect_notified.swap(true, Ordering::SeqCst) {
+                cb(reason);
+            }
         }
     }
 }
@@ -80,6 +91,26 @@ impl client::Handler for SshClientHandler {
             }
         }
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let message = match reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                if info.message.trim().is_empty() {
+                    "SFTP connection closed by remote host".to_string()
+                } else {
+                    format!("SFTP connection closed by remote host: {}", info.message)
+                }
+            }
+            client::DisconnectReason::Error(err) => {
+                format!("SFTP connection lost: {err}")
+            }
+        };
+        self.notify_disconnect_once(message);
+        Ok(())
+    }
 }
 
 enum SshControlMsg {
@@ -89,8 +120,16 @@ enum SshControlMsg {
 }
 
 pub struct SshProvider {
+    protocol: ProtocolKind,
     control_tx: mpsc::UnboundedSender<SshControlMsg>,
-    _handle: Arc<client::Handle<SshClientHandler>>,
+    handle: Arc<client::Handle<SshClientHandler>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<u32>,
 }
 
 impl SshProvider {
@@ -117,6 +156,8 @@ impl SshProvider {
             port,
             vault,
             host_key_error: Arc::clone(&host_key_error),
+            on_disconnect: None,
+            disconnect_notified: Arc::new(AtomicBool::new(false)),
         };
 
         let mut handle = client::connect(config, (host, port), handler)
@@ -211,9 +252,114 @@ impl SshProvider {
         });
 
         Ok(Self {
+            protocol: ProtocolKind::Ssh,
             control_tx,
-            _handle: shared_handle,
+            handle: shared_handle,
         })
+    }
+
+    pub async fn connect_sftp_only(
+        host: &str,
+        port: u16,
+        credential: ResolvedCredentialSecret,
+        vault: Arc<Mutex<VaultService>>,
+        on_disconnect: DisconnectCallback,
+    ) -> AppResult<Self> {
+        let config = Arc::new(client::Config {
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 3,
+            ..Default::default()
+        });
+
+        let host_key_error = Arc::new(Mutex::new(None));
+        let disconnect_notified = Arc::new(AtomicBool::new(false));
+        let handler = SshClientHandler {
+            host: host.to_string(),
+            port,
+            vault,
+            host_key_error: Arc::clone(&host_key_error),
+            on_disconnect: Some(Arc::clone(&on_disconnect)),
+            disconnect_notified: Arc::clone(&disconnect_notified),
+        };
+
+        let mut handle = client::connect(config, (host, port), handler)
+            .await
+            .map_err(|e| {
+                if let Ok(mut guard) = host_key_error.lock() {
+                    if let Some(msg) = guard.take() {
+                        return AppError::Connection(msg);
+                    }
+                }
+                AppError::Connection(format!("Failed to connect SFTP to {host}:{port}: {e}"))
+            })?;
+
+        authenticate(&mut handle, credential).await?;
+
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<SshControlMsg>();
+        let shared_handle = Arc::new(handle);
+        let handle_for_close = Arc::clone(&shared_handle);
+
+        tokio::spawn(async move {
+            while let Some(msg) = control_rx.recv().await {
+                if matches!(msg, SshControlMsg::Close) {
+                    let _ = handle_for_close
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    if !disconnect_notified.swap(true, Ordering::SeqCst) {
+                        on_disconnect("SFTP session closed".to_string());
+                    }
+                    break;
+                }
+            }
+        });
+
+        Ok(Self {
+            protocol: ProtocolKind::Sftp,
+            control_tx,
+            handle: shared_handle,
+        })
+    }
+
+    pub(crate) fn ssh_handle(&self) -> Arc<client::Handle<SshClientHandler>> {
+        Arc::clone(&self.handle)
+    }
+
+    /// Runs a command on a parallel SSH `exec` channel without touching the interactive PTY.
+    pub async fn exec_command(&self, command: &str, timeout: Duration) -> AppResult<ExecOutput> {
+        let handle = Arc::clone(&self.handle);
+        let cmd = command.to_string();
+
+        tokio::time::timeout(timeout, async move {
+            let mut channel = handle.channel_open_session().await.map_err(|e| {
+                AppError::Connection(format!("Failed to open SSH exec channel: {e}"))
+            })?;
+
+            channel.exec(true, cmd).await.map_err(|e| {
+                AppError::Connection(format!("Failed to execute remote command: {e}"))
+            })?;
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code = None;
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+
+            Ok(ExecOutput {
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                exit_code,
+            })
+        })
+        .await
+        .map_err(|_| AppError::Connection("Remote exec command timed out".to_string()))?
     }
 }
 
@@ -321,7 +467,7 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 impl SessionProvider for SshProvider {
     fn protocol(&self) -> ProtocolKind {
-        ProtocolKind::Ssh
+        self.protocol
     }
 
     fn write_input(&self, data: &[u8]) -> AppResult<()> {

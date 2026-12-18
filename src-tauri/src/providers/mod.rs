@@ -1,4 +1,5 @@
 pub mod local_shell;
+pub mod sftp;
 pub mod ssh;
 
 use serde::{Deserialize, Serialize};
