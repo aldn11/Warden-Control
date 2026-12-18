@@ -1,0 +1,27 @@
+# Internal project documentation & agent instructions (excluded from VCS)
+AGENTS.md
+GLOSSARY.md
+docs/
+.ai-memory.toml
+
+# Dependencies & build artifacts
+node_modules/
+dist/
+dist-ssr/
+*.tsbuildinfo
+src-tauri/target/
+
+# Local databases & runtime files
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.local
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

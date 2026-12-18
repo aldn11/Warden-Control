@@ -1,0 +1,162 @@
+import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import { useEffect, useRef } from "react";
+import { safeInvoke, safeListen } from "../../lib/tauri";
+import { toXtermTheme, type ThemeDefinition } from "../../themes/tokens";
+import type { TerminalOutputPayload } from "./types";
+
+const TERMINAL_OUTPUT_EVENT = "terminal-output";
+
+interface XtermPaneProps {
+  sessionId: string;
+  active: boolean;
+  theme: ThemeDefinition;
+}
+
+export function XtermPane({ sessionId, active, theme }: XtermPaneProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const terminalRef = useRef<Terminal | null>(null);
+  const fitAddonRef = useRef<FitAddon | null>(null);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) {
+      return;
+    }
+
+    const terminal = new Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily:
+        '"JetBrains Mono", "Fira Code", "Cascadia Code", monospace',
+      theme: toXtermTheme(theme),
+      scrollback: 10_000,
+      allowProposedApi: false,
+    });
+    const fitAddon = new FitAddon();
+    const webLinksAddon = new WebLinksAddon();
+
+    terminal.loadAddon(fitAddon);
+    terminal.loadAddon(webLinksAddon);
+    terminal.open(container);
+    terminalRef.current = terminal;
+    fitAddonRef.current = fitAddon;
+
+    // Wayland clipboard shortcuts (Ctrl+Shift+C / Ctrl+Shift+V)
+    terminal.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown" || !event.ctrlKey || !event.shiftKey) {
+        return true;
+      }
+      const key = event.key.toLowerCase();
+      if (key === "c") {
+        const selection = terminal.getSelection();
+        if (selection && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selection);
+        }
+        return false;
+      }
+      if (key === "v") {
+        if (navigator.clipboard?.readText) {
+          void navigator.clipboard.readText().then((text) => {
+            if (text) {
+              void safeInvoke<void>("session_write_input", {
+                sessionId,
+                data: text,
+              });
+            }
+          });
+        }
+        return false;
+      }
+      return true;
+    });
+
+    const inputDisposable = terminal.onData((data) => {
+      void safeInvoke<void>("session_write_input", { sessionId, data });
+    });
+
+    const syncSize = () => {
+      try {
+        fitAddon.fit();
+        if (terminal.cols > 0 && terminal.rows > 0) {
+          void safeInvoke<void>("session_resize", {
+            sessionId,
+            cols: terminal.cols,
+            rows: terminal.rows,
+          });
+        }
+      } catch {
+        // Container may be hidden during tab switch
+      }
+    };
+
+    syncSize();
+
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => syncSize())
+        : null;
+    resizeObserver?.observe(container);
+
+    // Direct stream listener -> terminal.write(...) (NEVER through React useState)
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void safeListen<TerminalOutputPayload>(TERMINAL_OUTPUT_EVENT, (payload) => {
+      if (disposed || payload.sessionId !== sessionId) {
+        return;
+      }
+      terminal.write(new Uint8Array(payload.bytes));
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+      resizeObserver?.disconnect();
+      inputDisposable.dispose();
+      terminal.dispose();
+      terminalRef.current = null;
+      fitAddonRef.current = null;
+    };
+    // Theme updates are handled in the separate effect below so we never recreate the PTY UI
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (terminalRef.current) {
+      terminalRef.current.options.theme = toXtermTheme(theme);
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    if (active && fitAddonRef.current && terminalRef.current) {
+      try {
+        fitAddonRef.current.fit();
+        terminalRef.current.focus();
+        void safeInvoke<void>("session_resize", {
+          sessionId,
+          cols: terminalRef.current.cols,
+          rows: terminalRef.current.rows,
+        });
+      } catch {
+        // Ignore fit errors in headless test environments
+      }
+    }
+  }, [active, sessionId]);
+
+  return (
+    <div
+      ref={containerRef}
+      data-testid={`xterm-pane-${sessionId}`}
+      className={active ? "h-full w-full p-1" : "hidden"}
+      style={{ backgroundColor: "var(--wc-bg)" }}
+    />
+  );
+}

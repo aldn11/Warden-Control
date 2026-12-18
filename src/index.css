@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+:root {
+  --wc-bg: #1a1b26;
+  --wc-bg-elevated: #16161e;
+  --wc-bg-surface: #24283b;
+  --wc-border: #2f3549;
+  --wc-fg: #c0caf5;
+  --wc-fg-muted: #787c99;
+  --wc-accent: #7aa2f7;
+  --wc-accent-fg: #15161e;
+  --wc-success: #9ece6a;
+  --wc-warning: #e0af68;
+  --wc-error: #f7768e;
+  --wc-info: #7dcfff;
+  --wc-selection: #33467c;
+  --wc-font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--wc-bg);
+  color: var(--wc-fg);
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+}
+
+.font-mono-terminal {
+  font-family: var(--wc-font-mono);
+}
+
+/* Custom thin scrollbars for tiling WM ergonomics */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--wc-bg-elevated);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--wc-border);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--wc-fg-muted);
+}

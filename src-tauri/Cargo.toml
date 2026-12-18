@@ -1,0 +1,50 @@
+[package]
+name = "warden-control"
+version = "0.1.0"
+description = "Linux-first remote session manager and secure MCP control plane for AI agents"
+authors = ["Warden Control"]
+edition = "2021"
+
+[lib]
+name = "warden_control_lib"
+crate-type = ["rlib"]
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dirs = "6"
+notify = "8"
+toml = "0.8"
+rusqlite = { version = "0.35", features = ["bundled", "backup"] }
+argon2 = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive", "serde"] }
+portable-pty = "0.9"
+russh = "0.52"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+

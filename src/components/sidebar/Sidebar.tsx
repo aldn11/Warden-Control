@@ -1,0 +1,184 @@
+import {
+  FolderTree,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Play,
+  Server,
+} from "lucide-react";
+import type { ReactNode } from "react";
+
+export type SidebarTab = "sessions" | "sftp" | "macros";
+
+interface SidebarProps {
+  activeTab: SidebarTab;
+  collapsed: boolean;
+  onSelectTab: (tab: SidebarTab) => void;
+  onToggleCollapse: () => void;
+  sessionsContent?: ReactNode;
+  sftpContent?: ReactNode;
+  macrosContent?: ReactNode;
+}
+
+const TABS: ReadonlyArray<{
+  id: SidebarTab;
+  label: string;
+  shortcut: string;
+  icon: typeof Server;
+}> = [
+  { id: "sessions", label: "Sessões", shortcut: "Ctrl+1", icon: Server },
+  { id: "sftp", label: "SFTP", shortcut: "Ctrl+2", icon: FolderTree },
+  { id: "macros", label: "Macros", shortcut: "Ctrl+3", icon: Play },
+];
+
+export function Sidebar({
+  activeTab,
+  collapsed,
+  onSelectTab,
+  onToggleCollapse,
+  sessionsContent,
+  sftpContent,
+  macrosContent,
+}: SidebarProps) {
+  if (collapsed) {
+    return (
+      <aside
+        aria-label="Barra lateral recolhida"
+        className="flex h-full w-10 shrink-0 flex-col items-center gap-2 border-r py-2"
+        style={{
+          backgroundColor: "var(--wc-bg-elevated)",
+          borderColor: "var(--wc-border)",
+        }}
+      >
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          title="Expandir barra lateral (Ctrl+Shift+B)"
+          aria-label="Expandir barra lateral"
+          className="rounded p-1.5 transition-colors hover:opacity-90"
+          style={{ color: "var(--wc-fg-muted)" }}
+        >
+          <PanelLeftOpen className="h-4 w-4" />
+        </button>
+        <div
+          className="my-1 h-px w-6"
+          style={{ backgroundColor: "var(--wc-border)" }}
+        />
+        {TABS.map((tab) => {
+          const Icon = tab.icon;
+          const isActive = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                onSelectTab(tab.id);
+                onToggleCollapse();
+              }}
+              title={`${tab.label} (${tab.shortcut})`}
+              aria-label={tab.label}
+              className="rounded p-1.5 transition-colors"
+              style={{
+                color: isActive ? "var(--wc-accent)" : "var(--wc-fg-muted)",
+                backgroundColor: isActive
+                  ? "var(--wc-bg-surface)"
+                  : "transparent",
+              }}
+            >
+              <Icon className="h-4 w-4" />
+            </button>
+          );
+        })}
+      </aside>
+    );
+  }
+
+  return (
+    <aside
+      aria-label="Barra lateral"
+      className="flex h-full w-64 shrink-0 flex-col border-r"
+      style={{
+        backgroundColor: "var(--wc-bg-elevated)",
+        borderColor: "var(--wc-border)",
+      }}
+    >
+      <div
+        className="flex items-center justify-between border-b px-2 py-1.5"
+        style={{ borderColor: "var(--wc-border)" }}
+      >
+        <div
+          role="tablist"
+          aria-label="Abas da barra lateral"
+          className="flex items-center gap-1"
+        >
+          {TABS.map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                title={`${tab.label} (${tab.shortcut})`}
+                onClick={() => onSelectTab(tab.id)}
+                className="flex items-center gap-1.5 rounded px-2 py-1 text-xs font-medium transition-colors"
+                style={{
+                  backgroundColor: isActive
+                    ? "var(--wc-bg-surface)"
+                    : "transparent",
+                  color: isActive ? "var(--wc-accent)" : "var(--wc-fg-muted)",
+                }}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          title="Recolher barra lateral (Ctrl+Shift+B)"
+          aria-label="Recolher barra lateral"
+          className="rounded p-1 transition-colors hover:opacity-90"
+          style={{ color: "var(--wc-fg-muted)" }}
+        >
+          <PanelLeftClose className="h-4 w-4" />
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        {activeTab === "sessions" &&
+          (sessionsContent ?? (
+            <div
+              className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs"
+              style={{ color: "var(--wc-fg-muted)" }}
+            >
+              <Server className="h-6 w-6 opacity-50" />
+              <p>Nenhum bookmark cadastrado.</p>
+            </div>
+          ))}
+        {activeTab === "sftp" &&
+          (sftpContent ?? (
+            <div
+              className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs"
+              style={{ color: "var(--wc-fg-muted)" }}
+            >
+              <FolderTree className="h-6 w-6 opacity-50" />
+              <p>Conecte a uma sessão SSH para navegar via SFTP.</p>
+            </div>
+          ))}
+        {activeTab === "macros" &&
+          (macrosContent ?? (
+            <div
+              className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs"
+              style={{ color: "var(--wc-fg-muted)" }}
+            >
+              <Play className="h-6 w-6 opacity-50" />
+              <p>Nenhuma macro gravada.</p>
+            </div>
+          ))}
+      </div>
+    </aside>
+  );
+}
