@@ -5,6 +5,7 @@ export type SessionStatus = "connecting" | "connected" | "disconnected";
 
 export interface ActiveSessionInfo {
   id: string;
+  shortId: string;
   bookmarkId: string | null;
   label: string;
   protocol: ProtocolKind;
@@ -27,4 +28,9 @@ export interface SessionStatusPayload {
   sessionId: string;
   status: SessionStatus;
   reason?: string | null;
+}
+
+export interface SessionPolicyPayload {
+  sessionId: string;
+  aiPolicy: AiAccessPolicy;
 }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 use crate::vault::crypto::{
@@ -289,8 +289,7 @@ impl VaultService {
         let mut decrypted = self.decrypt_field(blob)?;
         let raw_bytes = std::mem::take(&mut *decrypted);
         let text = String::from_utf8(raw_bytes).map_err(|err| {
-            let mut invalid = err.into_bytes();
-            invalid.zeroize();
+            let _invalid = Zeroizing::new(err.into_bytes());
             AppError::Crypto("Invalid UTF-8 in decrypted vault field".to_string())
         })?;
         Ok(Zeroizing::new(text))

@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 use crate::providers::local_shell::{DisconnectCallback, LocalShellProvider, OutputCallback};
@@ -11,6 +12,8 @@ use crate::providers::sftp::{
 };
 use crate::providers::ssh::SshProvider;
 use crate::providers::{ProtocolKind, SessionProvider};
+use crate::security::approval::ApprovalQueue;
+use crate::security::sudo::SudoPromptQueue;
 use crate::telemetry::{
     spawn_telemetry_collector, TelemetryCallback, TelemetryHandle, TelemetrySnapshot,
 };
@@ -20,6 +23,7 @@ use crate::vault::VaultService;
 
 pub const TERMINAL_OUTPUT_EVENT: &str = "terminal-output";
 pub const SESSION_STATUS_EVENT: &str = "session-status-changed";
+pub const SESSION_POLICY_EVENT: &str = "session-policy-changed";
 
 pub type CwdChangedCallback = Arc<dyn Fn(String, String, &'static str) + Send + Sync>;
 
@@ -43,6 +47,7 @@ pub enum SessionStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ActiveSessionInfo {
     pub id: String,
+    pub short_id: String,
     pub bookmark_id: Option<String>,
     pub label: String,
     pub protocol: ProtocolKind,
@@ -65,6 +70,17 @@ pub struct SessionStatusPayload {
     pub session_id: String,
     pub status: SessionStatus,
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPolicyPayload {
+    pub session_id: String,
+    pub ai_policy: AiAccessPolicy,
+}
+
+fn short_id_from_uuid(session_id: &str) -> String {
+    session_id.chars().filter(|c| *c != '-').take(8).collect()
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +116,8 @@ struct ManagedSession {
 #[derive(Default)]
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, ManagedSession>>,
+    approval_queue: Option<Arc<ApprovalQueue>>,
+    sudo_queue: Option<Arc<SudoPromptQueue>>,
 }
 
 impl SessionManager {
@@ -107,10 +125,31 @@ impl SessionManager {
         Self::default()
     }
 
+    pub fn with_approval_queue(approval_queue: Arc<ApprovalQueue>) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            approval_queue: Some(approval_queue),
+            sudo_queue: None,
+        }
+    }
+
+    pub fn with_security_queues(
+        approval_queue: Arc<ApprovalQueue>,
+        sudo_queue: Arc<SudoPromptQueue>,
+    ) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            approval_queue: Some(approval_queue),
+            sudo_queue: Some(sudo_queue),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn open_local_shell(
         &self,
         label: String,
         cwd: Option<&str>,
+        extra_env: &[(String, Zeroizing<String>)],
         cols: u16,
         rows: u16,
         on_output: impl Fn(String, Vec<u8>) + Send + Sync + 'static,
@@ -124,10 +163,12 @@ impl SessionManager {
         let disconnect_cb: DisconnectCallback =
             Arc::new(move |reason| on_disconnect(disc_id.clone(), reason));
 
-        let provider = LocalShellProvider::spawn(cwd, cols, rows, output_cb, disconnect_cb)?;
+        let provider =
+            LocalShellProvider::spawn(cwd, extra_env, cols, rows, output_cb, disconnect_cb)?;
 
         let info = ActiveSessionInfo {
             id: session_id.clone(),
+            short_id: short_id_from_uuid(&session_id),
             bookmark_id: None,
             label,
             protocol: ProtocolKind::Shell,
@@ -164,6 +205,7 @@ impl SessionManager {
         &self,
         vault: Arc<Mutex<VaultService>>,
         bookmark_id: String,
+        local_shell_env: &[(String, Zeroizing<String>)],
         cols: u16,
         rows: u16,
         on_output: impl Fn(String, Vec<u8>) + Send + Sync + 'static,
@@ -187,9 +229,15 @@ impl SessionManager {
         .map_err(|e| AppError::Internal(format!("Vault read task failed: {e}")))??;
 
         match bookmark.protocol {
-            ProtocolKind::Shell => {
-                self.open_local_shell(bookmark.name, None, cols, rows, on_output, on_disconnect)
-            }
+            ProtocolKind::Shell => self.open_local_shell(
+                bookmark.name,
+                None,
+                local_shell_env,
+                cols,
+                rows,
+                on_output,
+                on_disconnect,
+            ),
             ProtocolKind::Ssh => {
                 let credential = resolved_cred.ok_or_else(|| {
                     AppError::Validation(
@@ -318,6 +366,7 @@ impl SessionManager {
 
         let info = ActiveSessionInfo {
             id: session_id.clone(),
+            short_id: short_id_from_uuid(&session_id),
             bookmark_id: Some(bookmark.id.clone()),
             label: bookmark.name.clone(),
             protocol: ProtocolKind::Ssh,
@@ -381,6 +430,7 @@ impl SessionManager {
 
         let info = ActiveSessionInfo {
             id: session_id.clone(),
+            short_id: short_id_from_uuid(&session_id),
             bookmark_id: Some(bookmark.id.clone()),
             label: bookmark.name.clone(),
             protocol: ProtocolKind::Sftp,
@@ -498,6 +548,12 @@ impl SessionManager {
                 }
             }
         }
+        if let Some(ref queue) = self.approval_queue {
+            queue.cancel_for_session(session_id, "SSH session disconnected");
+        }
+        if let Some(ref queue) = self.sudo_queue {
+            queue.cancel_for_session(session_id, "SSH session disconnected");
+        }
     }
 
     pub fn close_session(&self, session_id: &str) -> AppResult<()> {
@@ -510,6 +566,13 @@ impl SessionManager {
                 handle.stop();
             }
             let _ = session.provider.close();
+        }
+        drop(guard);
+        if let Some(ref queue) = self.approval_queue {
+            queue.cancel_for_session(session_id, "Session tab closed");
+        }
+        if let Some(ref queue) = self.sudo_queue {
+            queue.cancel_for_session(session_id, "Session tab closed");
         }
         Ok(())
     }
@@ -536,6 +599,108 @@ impl SessionManager {
             .lock()
             .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
         Ok(guard.values().map(|s| s.info.clone()).collect())
+    }
+
+    pub fn list_active_ssh_sessions(&self, include_off: bool) -> AppResult<Vec<ActiveSessionInfo>> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        let mut sessions: Vec<ActiveSessionInfo> = guard
+            .values()
+            .filter(|s| {
+                s.info.protocol == ProtocolKind::Ssh
+                    && s.info.status == SessionStatus::Connected
+                    && (include_off || s.info.ai_policy != AiAccessPolicy::Off)
+            })
+            .map(|s| s.info.clone())
+            .collect();
+        sessions.sort_by(|a, b| a.label.cmp(&b.label).then(a.short_id.cmp(&b.short_id)));
+        Ok(sessions)
+    }
+
+    pub fn resolve_session_id(&self, id_or_short: &str) -> AppResult<String> {
+        let trimmed = id_or_short.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Validation(
+                "Session ID cannot be empty".to_string(),
+            ));
+        }
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        if guard.contains_key(trimmed) {
+            return Ok(trimmed.to_string());
+        }
+        let mut matches = guard
+            .values()
+            .filter(|s| s.info.short_id.eq_ignore_ascii_case(trimmed))
+            .map(|s| s.info.id.clone());
+        match (matches.next(), matches.next()) {
+            (Some(found), None) => Ok(found),
+            (Some(_), Some(_)) => Err(AppError::Validation(format!(
+                "Ambiguous short session ID: {trimmed}"
+            ))),
+            (None, _) => Err(AppError::NotFound(format!(
+                "Active session not found: {trimmed}"
+            ))),
+        }
+    }
+
+    pub fn get_session_info(&self, id_or_short: &str) -> AppResult<ActiveSessionInfo> {
+        let session_id = self.resolve_session_id(id_or_short)?;
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        guard
+            .get(&session_id)
+            .map(|s| s.info.clone())
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))
+    }
+
+    pub fn set_ai_policy(
+        &self,
+        id_or_short: &str,
+        policy: AiAccessPolicy,
+    ) -> AppResult<ActiveSessionInfo> {
+        let session_id = self.resolve_session_id(id_or_short)?;
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        let session = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))?;
+        if session.info.protocol != ProtocolKind::Ssh && policy != AiAccessPolicy::Off {
+            return Err(AppError::Validation(
+                "AI access policy can only be enabled on SSH sessions".to_string(),
+            ));
+        }
+        if session.info.status != SessionStatus::Connected && policy != AiAccessPolicy::Off {
+            return Err(AppError::Validation(
+                "AI access policy cannot be enabled on a disconnected session".to_string(),
+            ));
+        }
+        session.info.ai_policy = policy;
+        let updated = session.info.clone();
+        drop(guard);
+        if policy != AiAccessPolicy::ReadWriteGated {
+            if let Some(ref queue) = self.approval_queue {
+                queue.cancel_for_session(
+                    &session_id,
+                    "Session AI policy downgraded from READ_WRITE_GATED",
+                );
+            }
+            if let Some(ref queue) = self.sudo_queue {
+                queue.cancel_for_session(
+                    &session_id,
+                    "Session AI policy downgraded from READ_WRITE_GATED",
+                );
+            }
+        }
+        Ok(updated)
     }
 
     pub fn get_sftp_client(&self, session_id: &str) -> AppResult<Arc<SftpClient>> {
@@ -614,6 +779,141 @@ impl SessionManager {
 mod tests {
     use super::*;
 
+    struct DummyProvider;
+
+    impl SessionProvider for DummyProvider {
+        fn protocol(&self) -> ProtocolKind {
+            ProtocolKind::Ssh
+        }
+
+        fn write_input(&self, _data: &[u8]) -> AppResult<()> {
+            Ok(())
+        }
+
+        fn resize(&self, _cols: u16, _rows: u16) -> AppResult<()> {
+            Ok(())
+        }
+
+        fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+    }
+
+    fn insert_mock_ssh_session(
+        manager: &SessionManager,
+        label: &str,
+        host: &str,
+    ) -> ActiveSessionInfo {
+        let session_id = Uuid::new_v4().to_string();
+        let info = ActiveSessionInfo {
+            id: session_id.clone(),
+            short_id: short_id_from_uuid(&session_id),
+            bookmark_id: Some(format!("bm-{label}")),
+            label: label.to_string(),
+            protocol: ProtocolKind::Ssh,
+            host: host.to_string(),
+            port: 22,
+            status: SessionStatus::Connected,
+            ai_policy: AiAccessPolicy::Off,
+        };
+        let mut guard = manager.sessions.lock().expect("lock");
+        guard.insert(
+            session_id,
+            ManagedSession {
+                info: info.clone(),
+                provider: Arc::new(DummyProvider),
+                ssh_provider: None,
+                sftp: None,
+                cwd_state: Arc::new(Mutex::new(SessionCwdState::default())),
+                cd_tracker: Mutex::new(CdHeuristicTracker::new()),
+                on_cwd_changed: None,
+                telemetry_handle: None,
+                latest_telemetry: Arc::new(Mutex::new(None)),
+            },
+        );
+        info
+    }
+
+    #[test]
+    fn ssh_sessions_start_off_and_update_ai_policy_by_id_or_short_id() {
+        let manager = SessionManager::new();
+        let prod = insert_mock_ssh_session(&manager, "Prod Web", "10.0.0.10");
+        let db = insert_mock_ssh_session(&manager, "Staging DB", "10.0.0.20");
+
+        assert_eq!(prod.short_id.len(), 8);
+        assert!(!prod.short_id.contains('-'));
+        assert_eq!(prod.ai_policy, AiAccessPolicy::Off);
+        assert_eq!(db.ai_policy, AiAccessPolicy::Off);
+
+        // OFF sessions are never returned when include_off = false
+        assert!(manager
+            .list_active_ssh_sessions(false)
+            .expect("list enabled")
+            .is_empty());
+        assert_eq!(
+            manager
+                .list_active_ssh_sessions(true)
+                .expect("list all")
+                .len(),
+            2
+        );
+
+        // Update via full ID
+        let updated = manager
+            .set_ai_policy(&prod.id, AiAccessPolicy::ReadOnly)
+            .expect("set read only");
+        assert_eq!(updated.ai_policy, AiAccessPolicy::ReadOnly);
+
+        // Update via short ID
+        let updated_gated = manager
+            .set_ai_policy(&db.short_id, AiAccessPolicy::ReadWriteGated)
+            .expect("set gated via short_id");
+        assert_eq!(updated_gated.ai_policy, AiAccessPolicy::ReadWriteGated);
+
+        let enabled = manager
+            .list_active_ssh_sessions(false)
+            .expect("list enabled");
+        assert_eq!(enabled.len(), 2);
+        assert_eq!(enabled[0].label, "Prod Web");
+        assert_eq!(enabled[1].label, "Staging DB");
+
+        // Disconnecting removes it from active connected SSH list and blocks enabling policy
+        manager.mark_disconnected(&prod.id);
+        assert!(manager
+            .set_ai_policy(&prod.id, AiAccessPolicy::ReadOnly)
+            .is_err());
+        let enabled_after_disc = manager
+            .list_active_ssh_sessions(false)
+            .expect("list enabled after disconnect");
+        assert_eq!(enabled_after_disc.len(), 1);
+        assert_eq!(enabled_after_disc[0].id, db.id);
+    }
+
+    #[test]
+    fn local_shell_cannot_enable_ai_access_policy() {
+        let manager = SessionManager::new();
+        let shell = manager
+            .open_local_shell(
+                "Local Shell".to_string(),
+                None,
+                &[],
+                80,
+                24,
+                |_id, _bytes| {},
+                |_id, _reason| {},
+            )
+            .expect("open local shell");
+
+        let err = manager
+            .set_ai_policy(&shell.id, AiAccessPolicy::ReadOnly)
+            .expect_err("local shell should reject AI policy");
+        match err {
+            AppError::Validation(msg) => assert!(msg.contains("SSH"), "unexpected: {msg}"),
+            other => panic!("expected Validation error, got {other:?}"),
+        }
+        manager.close_session(&shell.id).expect("close");
+    }
+
     #[test]
     fn new_local_shell_starts_with_ai_policy_off_and_closes_cleanly() {
         let manager = SessionManager::new();
@@ -621,6 +921,7 @@ mod tests {
             .open_local_shell(
                 "Local Shell".to_string(),
                 None,
+                &[],
                 80,
                 24,
                 |_id, _bytes| {},
@@ -673,6 +974,7 @@ mod tests {
             .open_bookmark(
                 vault,
                 bm.id,
+                &[],
                 80,
                 24,
                 |_id, _bytes| {},

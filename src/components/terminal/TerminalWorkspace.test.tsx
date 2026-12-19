@@ -22,6 +22,7 @@ describe("WC-006 TerminalWorkspace", () => {
     const tabs: SessionTab[] = [
       {
         id: "s-1",
+        shortId: "a1b2c3d4",
         bookmarkId: "bm-1",
         label: "Prod Server",
         protocol: "ssh",
@@ -33,6 +34,7 @@ describe("WC-006 TerminalWorkspace", () => {
       },
       {
         id: "s-2",
+        shortId: "e5f60708",
         bookmarkId: null,
         label: "Shell Local",
         protocol: "shell",
@@ -73,6 +75,7 @@ describe("WC-006 TerminalWorkspace", () => {
     const onOpenSftpPanel = vi.fn();
     const sftpTab: SessionTab = {
       id: "s-sftp",
+      shortId: "11223344",
       bookmarkId: "bm-sftp",
       label: "Prod Files",
       protocol: "sftp",

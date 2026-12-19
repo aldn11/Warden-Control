@@ -39,6 +39,8 @@ russh = "0.52"
 russh-sftp = "2.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+tree-sitter = "0.25"
+tree-sitter-bash = "0.23"
 
 [lints.clippy]
 unwrap_used = "deny"

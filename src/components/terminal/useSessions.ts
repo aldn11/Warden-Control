@@ -3,11 +3,18 @@ import { invokeOrDevMock, safeInvoke, safeListen } from "../../lib/tauri";
 import type { SessionBookmark } from "../sidebar/types";
 import type {
   ActiveSessionInfo,
+  AiAccessPolicy,
+  SessionPolicyPayload,
   SessionStatusPayload,
   SessionTab,
 } from "./types";
 
 const SESSION_STATUS_EVENT = "session-status-changed";
+const SESSION_POLICY_EVENT = "session-policy-changed";
+
+function shortIdFromUuid(id: string): string {
+  return id.replace(/-/g, "").slice(0, 8);
+}
 
 function extractError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
@@ -25,10 +32,11 @@ export function useSessions() {
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
+    let unlistenPolicy: (() => void) | undefined;
 
     void (async () => {
-      unlisten = await safeListen<SessionStatusPayload>(
+      const stopStatus = await safeListen<SessionStatusPayload>(
         SESSION_STATUS_EVENT,
         (payload) => {
           if (!active) return;
@@ -45,43 +53,79 @@ export function useSessions() {
           );
         },
       );
+      if (!active) {
+        stopStatus();
+        return;
+      }
+      unlistenStatus = stopStatus;
+
+      const stopPolicy = await safeListen<SessionPolicyPayload>(
+        SESSION_POLICY_EVENT,
+        (payload) => {
+          if (!active) return;
+          setTabs((prev) =>
+            prev.map((tab) =>
+              tab.id === payload.sessionId
+                ? {
+                    ...tab,
+                    aiPolicy: payload.aiPolicy,
+                  }
+                : tab,
+            ),
+          );
+        },
+      );
+      if (!active) {
+        stopPolicy();
+        return;
+      }
+      unlistenPolicy = stopPolicy;
     })();
 
     return () => {
       active = false;
-      unlisten?.();
+      unlistenStatus?.();
+      unlistenPolicy?.();
     };
   }, []);
 
-  const openLocalShell = useCallback(async (label = "Local Shell") => {
-    setConnectionError(null);
-    try {
-      const info = await invokeOrDevMock<ActiveSessionInfo>(
-        "session_open_local_shell",
-        {
-          label,
-          cols: 100,
-          rows: 30,
-        },
-        () => ({
-          id: crypto.randomUUID(),
-          bookmarkId: null,
-          label,
-          protocol: "shell",
-          host: "localhost",
-          port: 0,
-          status: "connected",
-          aiPolicy: "OFF",
-        }),
-      );
-      setTabs((prev) => [...prev, info]);
-      setActiveTabId(info.id);
-      return info;
-    } catch (err) {
-      setConnectionError(extractError(err));
-      return null;
-    }
-  }, []);
+  const openLocalShell = useCallback(
+    async (label = "Local Shell", cwd?: string) => {
+      setConnectionError(null);
+      try {
+        const info = await invokeOrDevMock<ActiveSessionInfo>(
+          "session_open_local_shell",
+          {
+            label,
+            cwd: cwd ?? null,
+            cols: 100,
+            rows: 30,
+          },
+          () => {
+            const id = crypto.randomUUID();
+            return {
+              id,
+              shortId: shortIdFromUuid(id),
+              bookmarkId: null,
+              label,
+              protocol: "shell",
+              host: "localhost",
+              port: 0,
+              status: "connected",
+              aiPolicy: "OFF",
+            };
+          },
+        );
+        setTabs((prev) => [...prev, info]);
+        setActiveTabId(info.id);
+        return info;
+      } catch (err) {
+        setConnectionError(extractError(err));
+        return null;
+      }
+    },
+    [],
+  );
 
   const openBookmark = useCallback(async (bookmark: SessionBookmark) => {
     setConnectionError(null);
@@ -93,16 +137,20 @@ export function useSessions() {
           cols: 100,
           rows: 30,
         },
-        () => ({
-          id: crypto.randomUUID(),
-          bookmarkId: bookmark.id,
-          label: bookmark.name,
-          protocol: bookmark.protocol,
-          host: bookmark.host,
-          port: bookmark.port,
-          status: "connected",
-          aiPolicy: "OFF",
-        }),
+        () => {
+          const id = crypto.randomUUID();
+          return {
+            id,
+            shortId: shortIdFromUuid(id),
+            bookmarkId: bookmark.id,
+            label: bookmark.name,
+            protocol: bookmark.protocol,
+            host: bookmark.host,
+            port: bookmark.port,
+            status: "connected",
+            aiPolicy: "OFF",
+          };
+        },
       );
       setTabs((prev) => [...prev, info]);
       setActiveTabId(info.id);
@@ -146,6 +194,43 @@ export function useSessions() {
     [closeTab, openBookmark, openLocalShell],
   );
 
+  const setAiPolicy = useCallback(
+    async (sessionId: string, policy: AiAccessPolicy) => {
+      setConnectionError(null);
+      try {
+        const current = tabs.find((t) => t.id === sessionId);
+        const updated = await invokeOrDevMock<ActiveSessionInfo>(
+          "session_set_ai_policy",
+          {
+            sessionId,
+            policy,
+          },
+          () => ({
+            ...(current ?? {
+              id: sessionId,
+              shortId: shortIdFromUuid(sessionId),
+              bookmarkId: null,
+              label: "SSH",
+              protocol: "ssh" as const,
+              host: "localhost",
+              port: 22,
+              status: "connected" as const,
+            }),
+            aiPolicy: policy,
+          }),
+        );
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === sessionId ? { ...tab, aiPolicy: updated.aiPolicy } : tab,
+          ),
+        );
+      } catch (err) {
+        setConnectionError(extractError(err));
+      }
+    },
+    [tabs],
+  );
+
   return {
     tabs,
     activeTabId,
@@ -156,5 +241,6 @@ export function useSessions() {
     openBookmark,
     closeTab,
     reconnectTab,
+    setAiPolicy,
   };
 }

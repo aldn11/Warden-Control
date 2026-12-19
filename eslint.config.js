@@ -34,7 +34,7 @@ export default tseslint.config(
               group: ["**/lib/tauri"],
               importNames: ["isTauriRuntime"],
               message:
-                "Use invokeOrDevMock, safeInvoke, safeListen, or safeOnDragDropEvent from src/lib/tauri.ts instead of calling isTauriRuntime directly.",
+                "Use invokeOrDevMock (fail-closed in production), safeInvoke (dev-null fallback, fail-closed in production), subscribeTauriEvent, or safeOnDragDropEvent from src/lib/tauri.ts instead of calling isTauriRuntime directly.",
             },
           ],
         },

@@ -11,8 +11,10 @@ use tokio::sync::mpsc;
 use crate::error::{AppError, AppResult};
 use crate::providers::local_shell::{DisconnectCallback, OutputCallback};
 use crate::providers::{ProtocolKind, SessionProvider};
+use crate::security::sudo::SudoStreamSanitizer;
 use crate::vault::credentials::{CredentialAuthKind, ResolvedCredentialSecret};
 use crate::vault::{HostKeyCheck, VaultService};
+use zeroize::Zeroizing;
 
 pub(crate) struct SshClientHandler {
     host: String,
@@ -326,6 +328,41 @@ impl SshProvider {
 
     /// Runs a command on a parallel SSH `exec` channel without touching the interactive PTY.
     pub async fn exec_command(&self, command: &str, timeout: Duration) -> AppResult<ExecOutput> {
+        self.exec_command_streaming(command, timeout, |_| {}, |_| {})
+            .await
+    }
+
+    /// Runs a command on a parallel SSH `exec` channel, streaming stdout/stderr chunks live
+    /// without touching the user's interactive PTY.
+    pub async fn exec_command_streaming<FOut, FErr>(
+        &self,
+        command: &str,
+        timeout: Duration,
+        on_stdout: FOut,
+        on_stderr: FErr,
+    ) -> AppResult<ExecOutput>
+    where
+        FOut: FnMut(&str) + Send,
+        FErr: FnMut(&str) + Send,
+    {
+        self.exec_command_streaming_with_stdin(command, None, timeout, on_stdout, on_stderr)
+            .await
+    }
+
+    /// Runs a command on a parallel SSH `exec` channel, optionally injecting a zeroized secret
+    /// (e.g. `sudo -S` password) over stdin and scrubbing any marker/secret from all output streams.
+    pub async fn exec_command_streaming_with_stdin<FOut, FErr>(
+        &self,
+        command: &str,
+        stdin_secret: Option<Zeroizing<String>>,
+        timeout: Duration,
+        mut on_stdout: FOut,
+        mut on_stderr: FErr,
+    ) -> AppResult<ExecOutput>
+    where
+        FOut: FnMut(&str) + Send,
+        FErr: FnMut(&str) + Send,
+    {
         let handle = Arc::clone(&self.handle);
         let cmd = command.to_string();
 
@@ -338,23 +375,64 @@ impl SshProvider {
                 AppError::Connection(format!("Failed to execute remote command: {e}"))
             })?;
 
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
+            let mut out_sanitizer = SudoStreamSanitizer::new(stdin_secret.clone());
+            let mut err_sanitizer = SudoStreamSanitizer::new(stdin_secret.clone());
+
+            if let Some(secret) = stdin_secret {
+                let payload = Zeroizing::new(format!("{}\n", secret.as_str()));
+                let send_res = channel.data(payload.as_bytes()).await;
+                let _ = channel.eof().await;
+                drop(payload);
+                drop(secret);
+                send_res.map_err(|e| {
+                    AppError::Connection(format!(
+                        "Failed to send elevation secret to exec channel: {e}"
+                    ))
+                })?;
+            }
+
+            let mut stdout = String::new();
+            let mut stderr = String::new();
             let mut exit_code = None;
 
             while let Some(msg) = channel.wait().await {
                 match msg {
-                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                    ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                    ChannelMsg::Data { data } => {
+                        let raw = String::from_utf8_lossy(&data);
+                        let clean = out_sanitizer.feed(&raw);
+                        if !clean.is_empty() {
+                            on_stdout(&clean);
+                            stdout.push_str(&clean);
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        let raw = String::from_utf8_lossy(&data);
+                        let clean = err_sanitizer.feed(&raw);
+                        if !clean.is_empty() {
+                            on_stderr(&clean);
+                            stderr.push_str(&clean);
+                        }
+                    }
                     ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
                     ChannelMsg::Eof | ChannelMsg::Close => break,
                     _ => {}
                 }
             }
 
+            let tail_out = out_sanitizer.finish();
+            if !tail_out.is_empty() {
+                on_stdout(&tail_out);
+                stdout.push_str(&tail_out);
+            }
+            let tail_err = err_sanitizer.finish();
+            if !tail_err.is_empty() {
+                on_stderr(&tail_err);
+                stderr.push_str(&tail_err);
+            }
+
             Ok(ExecOutput {
-                stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                stdout,
+                stderr,
                 exit_code,
             })
         })

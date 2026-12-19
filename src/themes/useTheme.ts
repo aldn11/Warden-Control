@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { safeInvoke, safeListen } from "../lib/tauri";
+import { safeInvoke, subscribeTauriEvent } from "../lib/tauri";
 import { BUILTIN_THEMES, TOKYO_NIGHT_THEME } from "./builtins";
 import { applyThemeToDocument, type ThemeDefinition } from "./tokens";
 
@@ -22,7 +22,6 @@ export function useTheme() {
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
 
     void (async () => {
       const [remoteBuiltins, currentOmarchy] = await Promise.all([
@@ -36,20 +35,20 @@ export function useTheme() {
         setBuiltinThemes(remoteBuiltins);
       }
       setOmarchyTheme(currentOmarchy);
-
-      unlisten = await safeListen<ThemeDefinition>(
-        OMARCHY_THEME_CHANGED_EVENT,
-        (updated) => {
-          if (active) {
-            setOmarchyTheme(updated);
-          }
-        },
-      );
     })();
+
+    const unsubscribe = subscribeTauriEvent<ThemeDefinition>(
+      OMARCHY_THEME_CHANGED_EVENT,
+      (updated) => {
+        if (active) {
+          setOmarchyTheme(updated);
+        }
+      },
+    );
 
     return () => {
       active = false;
-      unlisten?.();
+      unsubscribe();
     };
   }, []);
 

@@ -1,5 +1,6 @@
 import { Plus, RotateCcw, Trash2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
+import { useModalDialog } from "../../lib/useModalDialog";
 import {
   validateRegexPattern,
   type HighlightColor,
@@ -50,16 +51,12 @@ export function HighlightRulesModal({
   const [formError, setFormError] = useState<string | null>(null);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
-    nameInputRef.current?.focus();
-    return () => {
-      previousFocusRef.current?.focus();
-    };
-  }, [open]);
+  useModalDialog({
+    open,
+    onEscape: onClose,
+    initialFocusRef: nameInputRef,
+  });
 
   if (!open) return null;
 
@@ -85,12 +82,6 @@ export function HighlightRulesModal({
       role="dialog"
       aria-modal="true"
       aria-label="Semantic highlight rules"
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          onClose();
-        }
-      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
     >
       <div

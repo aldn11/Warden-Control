@@ -1,5 +1,6 @@
 import { Save, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useModalDialog } from "../../lib/useModalDialog";
 import {
   formatKeyboardEventShortcut,
   validateMacroShortcut,
@@ -31,7 +32,12 @@ export function MacroModal({
   const [saving, setSaving] = useState(false);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useModalDialog({
+    open,
+    onEscape: onClose,
+    initialFocusRef: nameInputRef,
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -40,15 +46,6 @@ export function MacroModal({
     setShortcut(editingMacro?.shortcut ?? "");
     setError(null);
   }, [open, editingMacro, initialSequence]);
-
-  useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
-    nameInputRef.current?.focus();
-    return () => {
-      previousFocusRef.current?.focus();
-    };
-  }, [open]);
 
   if (!open) return null;
 
@@ -97,12 +94,6 @@ export function MacroModal({
       role="dialog"
       aria-modal="true"
       aria-label={editingMacro ? "Edit macro" : "New macro"}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          onClose();
-        }
-      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
     >
       <div

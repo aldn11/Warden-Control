@@ -5,7 +5,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 
@@ -13,15 +13,15 @@ pub const NONCE_LEN: usize = 12;
 pub const KEY_LEN: usize = 32;
 pub const SALT_LEN: usize = 16;
 
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct SecretKey([u8; KEY_LEN]);
+#[derive(Clone)]
+pub struct SecretKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl SecretKey {
     pub fn try_from_slice(slice: &[u8]) -> AppResult<Self> {
         if slice.len() != KEY_LEN {
             return Err(AppError::Crypto("Tamanho de DEK inválido".to_string()));
         }
-        let mut key = Self([0u8; KEY_LEN]);
+        let mut key = Self(Zeroizing::new([0u8; KEY_LEN]));
         key.0.copy_from_slice(slice);
         Ok(key)
     }
@@ -70,8 +70,8 @@ pub fn generate_salt() -> [u8; SALT_LEN] {
 }
 
 pub fn generate_random_key() -> SecretKey {
-    let mut key = SecretKey([0u8; KEY_LEN]);
-    OsRng.fill_bytes(&mut key.0);
+    let mut key = SecretKey(Zeroizing::new([0u8; KEY_LEN]));
+    OsRng.fill_bytes(&mut *key.0);
     key
 }
 
@@ -83,9 +83,9 @@ pub fn derive_kek(
     let params = Params::new(config.m_cost, config.t_cost, config.p_cost, Some(KEY_LEN))
         .map_err(|e| AppError::Crypto(format!("Parâmetros Argon2id inválidos: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = SecretKey([0u8; KEY_LEN]);
+    let mut key = SecretKey(Zeroizing::new([0u8; KEY_LEN]));
     argon2
-        .hash_password_into(master_password, salt, &mut key.0)
+        .hash_password_into(master_password, salt, &mut *key.0)
         .map_err(|e| AppError::Crypto(format!("Falha na derivação Argon2id: {e}")))?;
     Ok(key)
 }

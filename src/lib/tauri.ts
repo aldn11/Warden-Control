@@ -35,10 +35,15 @@ export async function safeInvoke<T>(
   command: string,
   args?: Record<string, unknown>,
 ): Promise<T | null> {
-  if (!isTauriRuntime()) {
+  if (isTauriRuntime()) {
+    return invoke<T>(command, args);
+  }
+  if (isDevBrowserMockEnabled()) {
     return null;
   }
-  return invoke<T>(command, args);
+  throw new Error(
+    `Tauri IPC bridge unavailable for command "${command}". Run Warden Control as a desktop application.`,
+  );
 }
 
 export async function safeListen<T>(
@@ -49,6 +54,34 @@ export async function safeListen<T>(
     return () => {};
   }
   return listen<T>(event, (ev) => handler(ev.payload));
+}
+
+export function subscribeTauriEvent<T>(
+  event: string,
+  handler: (payload: T) => void,
+): () => void {
+  let cancelled = false;
+  let unlisten: UnlistenFn | null = null;
+
+  void safeListen<T>(event, (payload) => {
+    if (!cancelled) {
+      handler(payload);
+    }
+  }).then((fn) => {
+    if (cancelled) {
+      fn();
+    } else {
+      unlisten = fn;
+    }
+  });
+
+  return () => {
+    cancelled = true;
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
+    }
+  };
 }
 
 export async function safeOnDragDropEvent(

@@ -1,5 +1,6 @@
 import { Save, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useModalDialog } from "../../lib/useModalDialog";
 
 interface RemoteFileEditorModalProps {
   open: boolean;
@@ -20,22 +21,17 @@ export function RemoteFileEditorModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useModalDialog({
+    open: Boolean(open && filePath),
+    onEscape: onClose,
+    initialFocusRef: textareaRef,
+  });
 
   useEffect(() => {
     setContent(initialContent);
     setError(null);
   }, [initialContent, filePath]);
-
-  useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
-    textareaRef.current?.focus();
-
-    return () => {
-      previousFocusRef.current?.focus();
-    };
-  }, [open]);
 
   if (!open || !filePath) {
     return null;
@@ -59,10 +55,7 @@ export function RemoteFileEditorModal({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
       void handleSave();
     }

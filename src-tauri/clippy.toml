@@ -4,4 +4,5 @@ allow-panic-in-tests = true
 allow-dbg-in-tests = true
 disallowed-methods = [
   { path = "tokio::runtime::Handle::try_current", reason = "Spawn async work directly with tokio::spawn from an async context or pass an explicit runtime handle." },
+  { path = "zeroize::Zeroize::zeroize", reason = "Wrap secrets in zeroize::Zeroizing<T> or ZeroizeOnDrop for RAII scrubbing across early returns; allow explicitly only inside Drop implementations." },
 ]

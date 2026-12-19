@@ -5,6 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useEffect, useMemo, useRef } from "react";
 import { safeInvoke, safeListen } from "../../lib/tauri";
 import { toXtermTheme, type ThemeDefinition } from "../../themes/tokens";
+import { AiMirrorFormatter, type AiMirrorEventPayload } from "./aiMirroring";
 import {
   compileHighlightRules,
   DEFAULT_HIGHLIGHT_RULES,
@@ -14,6 +15,7 @@ import {
 import type { TerminalOutputPayload } from "./types";
 
 const TERMINAL_OUTPUT_EVENT = "terminal-output";
+const AI_MIRROR_EVENT = "ai-command-mirror";
 
 interface XtermPaneProps {
   sessionId: string;
@@ -140,9 +142,23 @@ export function XtermPane({
     // Direct stream listener -> semantic highlight -> terminal.write(...) (NEVER through React useState)
     const decoder = new TextDecoder("utf-8", { fatal: false });
     const highlighter = new SemanticHighlightStream();
+    const mirrorFormatter = new AiMirrorFormatter();
+    const deferredMirrorBlocks: string[] = [];
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let unlistenMirror: (() => void) | undefined;
+
+    const flushDeferredMirror = () => {
+      if (
+        deferredMirrorBlocks.length > 0 &&
+        terminal.buffer.active.type === "normal"
+      ) {
+        terminal.write(deferredMirrorBlocks.join(""));
+        deferredMirrorBlocks.length = 0;
+      }
+    };
+
     void safeListen<TerminalOutputPayload>(TERMINAL_OUTPUT_EVENT, (payload) => {
       if (disposed || payload.sessionId !== sessionId) {
         return;
@@ -162,6 +178,7 @@ export function XtermPane({
       if (processed) {
         terminal.write(processed);
       }
+      flushDeferredMirror();
       if (highlighter.hasPendingLine()) {
         flushTimer = setTimeout(() => {
           flushTimer = null;
@@ -173,6 +190,7 @@ export function XtermPane({
           if (flushed) {
             terminal.write(flushed);
           }
+          flushDeferredMirror();
         }, 16);
       }
     }).then((fn) => {
@@ -183,6 +201,43 @@ export function XtermPane({
       }
     });
 
+    // AI Command Mirroring listener: writes formatted blocks directly to xterm.js,
+    // deferring while an interactive alternate-screen TUI (vim/htop) is active.
+    void safeListen<AiMirrorEventPayload>(AI_MIRROR_EVENT, (payload) => {
+      if (disposed || payload.sessionId !== sessionId) {
+        return;
+      }
+      const formatted = mirrorFormatter.format(payload);
+      if (!formatted) {
+        return;
+      }
+      if (terminal.buffer.active.type === "alternate") {
+        deferredMirrorBlocks.push(formatted);
+      } else {
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (highlighter.hasPendingLine()) {
+          const flushed = highlighter.flush(
+            compiledRulesRef.current,
+            highlightEnabledRef.current,
+          );
+          if (flushed) {
+            terminal.write(flushed);
+          }
+        }
+        flushDeferredMirror();
+        terminal.write(formatted);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenMirror = fn;
+      }
+    });
+
     return () => {
       disposed = true;
       if (flushTimer !== null) {
@@ -190,6 +245,7 @@ export function XtermPane({
         flushTimer = null;
       }
       unlisten?.();
+      unlistenMirror?.();
       resizeObserver?.disconnect();
       inputDisposable.dispose();
       terminal.dispose();

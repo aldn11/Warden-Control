@@ -10,11 +10,15 @@ import {
 } from "lucide-react";
 import { APP_SHORTCUTS } from "../../lib/shortcuts";
 import type { ThemeDefinition } from "../../themes/tokens";
+import { AiPolicyBadge } from "../ai/AiPolicyBadge";
+import { AiPolicySelector } from "../ai/AiPolicySelector";
+import { McpStatusBadge } from "../ai/McpStatusBadge";
+import type { McpServerStatus } from "../ai/useMcpStatus";
 import {
   DEFAULT_HIGHLIGHT_RULES,
   type HighlightRule,
 } from "./semanticHighlight";
-import type { SessionTab } from "./types";
+import type { AiAccessPolicy, SessionTab } from "./types";
 import { XtermPane } from "./XtermPane";
 
 interface TerminalWorkspaceProps {
@@ -32,6 +36,8 @@ interface TerminalWorkspaceProps {
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onReconnectTab: (tab: SessionTab) => void;
+  onChangeAiPolicy?: (sessionId: string, policy: AiAccessPolicy) => void;
+  mcpStatus?: McpServerStatus;
   onNewLocalShell: () => void;
   onDismissError: () => void;
 }
@@ -51,6 +57,8 @@ export function TerminalWorkspace({
   onSelectTab,
   onCloseTab,
   onReconnectTab,
+  onChangeAiPolicy,
+  mcpStatus,
   onNewLocalShell,
   onDismissError,
 }: TerminalWorkspaceProps) {
@@ -107,6 +115,9 @@ export function TerminalWorkspace({
                   <Server className="h-3 w-3 shrink-0" />
                 )}
                 <span className="max-w-36 truncate">{tab.label}</span>
+                {tab.protocol === "ssh" && tab.aiPolicy !== "OFF" && (
+                  <AiPolicyBadge policy={tab.aiPolicy} compact />
+                )}
                 <button
                   type="button"
                   onClick={(e) => {
@@ -134,7 +145,19 @@ export function TerminalWorkspace({
           <Plus className="h-3.5 w-3.5" />
         </button>
 
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {activeTab && activeTab.protocol === "ssh" && onChangeAiPolicy && (
+            <AiPolicySelector
+              sessionId={activeTab.id}
+              shortId={activeTab.shortId}
+              policy={activeTab.aiPolicy}
+              disabled={activeTab.status !== "connected"}
+              onChange={(policy) => onChangeAiPolicy(activeTab.id, policy)}
+            />
+          )}
+          {activeTab && activeTab.protocol === "shell" && mcpStatus && (
+            <McpStatusBadge status={mcpStatus} />
+          )}
           {activeTab && activeTab.protocol !== "sftp" && onToggleTabHighlight && (
             <button
               type="button"

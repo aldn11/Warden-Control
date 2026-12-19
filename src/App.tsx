@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
+import { ApprovalGateModal } from "./components/ai/ApprovalGateModal";
+import { SudoPromptModal } from "./components/ai/SudoPromptModal";
+import { useApprovals } from "./components/ai/useApprovals";
+import { useMcpStatus } from "./components/ai/useMcpStatus";
+import { useSudoPrompts } from "./components/ai/useSudoPrompts";
 import { BookmarkModal } from "./components/sidebar/BookmarkModal";
 import { MacroModal } from "./components/sidebar/MacroModal";
 import { MacrosPanel } from "./components/sidebar/MacrosPanel";
@@ -56,6 +61,9 @@ export function App() {
   const macrosStore = useMacros(vault.status.unlocked);
   const sessions = useSessions();
   const highlightStore = useHighlightRules();
+  const mcpStatus = useMcpStatus(vault.status.unlocked);
+  const approvals = useApprovals(vault.status.unlocked);
+  const sudoPrompts = useSudoPrompts(vault.status.unlocked);
 
   const anyModalOpen =
     themeModalOpen ||
@@ -64,6 +72,8 @@ export function App() {
     bookmarkModalOpen ||
     macroModalOpen ||
     highlightModalOpen ||
+    approvals.pendingApprovals.length > 0 ||
+    sudoPrompts.pendingPrompts.length > 0 ||
     !vault.status.unlocked;
 
   const resolveActiveMacro = useCallback(
@@ -295,6 +305,10 @@ export function App() {
             onReconnectTab={(tab) => {
               void sessions.reconnectTab(tab, bookmarksStore.bookmarks);
             }}
+            onChangeAiPolicy={(sessionId, policy) => {
+              void sessions.setAiPolicy(sessionId, policy);
+            }}
+            mcpStatus={mcpStatus}
             onNewLocalShell={() => {
               void sessions.openLocalShell();
             }}
@@ -364,6 +378,17 @@ export function App() {
         onDeleteRule={highlightStore.deleteRule}
         onResetDefaults={highlightStore.resetDefaults}
         onClose={() => setHighlightModalOpen(false)}
+      />
+      <ApprovalGateModal
+        requests={approvals.pendingApprovals}
+        onApprove={approvals.approve}
+        onEditAndApprove={approvals.editAndApprove}
+        onDeny={approvals.deny}
+      />
+      <SudoPromptModal
+        requests={sudoPrompts.pendingPrompts}
+        onSubmit={sudoPrompts.submitPassword}
+        onCancel={sudoPrompts.cancelPrompt}
       />
     </div>
   );

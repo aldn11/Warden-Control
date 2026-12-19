@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 use crate::providers::{ProtocolKind, SessionProvider};
@@ -18,19 +19,31 @@ pub struct LocalShellProvider {
 impl LocalShellProvider {
     pub fn spawn(
         cwd: Option<&str>,
+        extra_env: &[(String, Zeroizing<String>)],
         cols: u16,
         rows: u16,
         on_output: OutputCallback,
         on_disconnect: DisconnectCallback,
     ) -> AppResult<Self> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-        Self::spawn_command(&shell, &[], cwd, cols, rows, on_output, on_disconnect)
+        Self::spawn_command(
+            &shell,
+            &[],
+            cwd,
+            extra_env,
+            cols,
+            rows,
+            on_output,
+            on_disconnect,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_command(
         program: &str,
         args: &[&str],
         cwd: Option<&str>,
+        extra_env: &[(String, Zeroizing<String>)],
         cols: u16,
         rows: u16,
         on_output: OutputCallback,
@@ -44,7 +57,7 @@ impl LocalShellProvider {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| AppError::Connection(format!("Falha ao abrir PTY local: {e}")))?;
+            .map_err(|e| AppError::Connection(format!("Failed to open local PTY: {e}")))?;
 
         let mut cmd = CommandBuilder::new(program);
         for arg in args {
@@ -52,6 +65,9 @@ impl LocalShellProvider {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        for (key, value) in extra_env {
+            cmd.env(key, value.as_str());
+        }
         if let Some(dir) = cwd {
             if !dir.trim().is_empty() {
                 cmd.cwd(dir);
@@ -156,6 +172,7 @@ mod tests {
             "/bin/sh",
             &["-c", "printf 'warden_pty_ok\\n'"],
             None,
+            &[],
             80,
             24,
             Arc::new(move |bytes| {

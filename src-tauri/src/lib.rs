@@ -13,9 +13,16 @@ use std::sync::{Arc, Mutex};
 
 use notify::RecommendedWatcher;
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
+use crate::mcp::{McpServer, SessionManagerMcpBackend, AI_MIRROR_EVENT};
 use crate::omarchy::ThemeDefinition;
+use crate::security::approval::{
+    ApprovalEvent, ApprovalQueue, APPROVAL_REQUESTED_EVENT, APPROVAL_RESOLVED_EVENT,
+};
+use crate::security::sudo::{
+    SudoPromptEvent, SudoPromptQueue, SUDO_PROMPT_REQUESTED_EVENT, SUDO_PROMPT_RESOLVED_EVENT,
+};
 use crate::session_manager::SessionManager;
 use crate::vault::VaultService;
 
@@ -30,6 +37,9 @@ pub struct AppInfo {
 pub struct ThemeWatcherState(pub Mutex<Option<RecommendedWatcher>>);
 pub struct VaultState(pub Arc<Mutex<VaultService>>);
 pub struct SessionManagerState(pub Arc<SessionManager>);
+pub struct McpServerState(pub Arc<Mutex<Option<McpServer>>>);
+pub struct ApprovalQueueState(pub Arc<ApprovalQueue>);
+pub struct SudoPromptQueueState(pub Arc<SudoPromptQueue>);
 
 #[tauri::command]
 fn get_app_info() -> AppInfo {
@@ -61,14 +71,67 @@ pub fn run() {
     let vault_path = VaultService::default_vault_path()
         .unwrap_or_else(|_| PathBuf::from(".warden-control-vault.db"));
     let vault_service = Arc::new(Mutex::new(VaultService::new(vault_path)));
-    let session_manager = Arc::new(SessionManager::new());
+    let approval_queue = Arc::new(ApprovalQueue::new());
+    let sudo_queue = Arc::new(SudoPromptQueue::new());
+    let session_manager = Arc::new(SessionManager::with_security_queues(
+        Arc::clone(&approval_queue),
+        Arc::clone(&sudo_queue),
+    ));
+    let mcp_state: Arc<Mutex<Option<McpServer>>> = Arc::new(Mutex::new(None));
+    let sessions_for_mcp = Arc::clone(&session_manager);
+    let approvals_for_setup = Arc::clone(&approval_queue);
+    let sudo_for_setup = Arc::clone(&sudo_queue);
+    let mcp_for_setup = Arc::clone(&mcp_state);
 
     let builder = tauri::Builder::default()
         .manage(VaultState(vault_service))
         .manage(SessionManagerState(session_manager))
-        .setup(|app| {
+        .manage(McpServerState(mcp_state))
+        .manage(ApprovalQueueState(approval_queue))
+        .manage(SudoPromptQueueState(sudo_queue))
+        .setup(move |app| {
             let watcher = omarchy::start_theme_watcher(app.handle().clone());
             app.manage(ThemeWatcherState(Mutex::new(watcher)));
+
+            let app_for_approvals = app.handle().clone();
+            approvals_for_setup.set_event_callback(Arc::new(move |event| match event {
+                ApprovalEvent::Requested(req) => {
+                    let _ = app_for_approvals.emit(APPROVAL_REQUESTED_EVENT, req);
+                }
+                ApprovalEvent::Resolved(res) => {
+                    let _ = app_for_approvals.emit(APPROVAL_RESOLVED_EVENT, res);
+                }
+            }));
+
+            let app_for_sudo = app.handle().clone();
+            sudo_for_setup.set_event_callback(Arc::new(move |event| match event {
+                SudoPromptEvent::Requested(req) => {
+                    let _ = app_for_sudo.emit(SUDO_PROMPT_REQUESTED_EVENT, req);
+                }
+                SudoPromptEvent::Resolved(res) => {
+                    let _ = app_for_sudo.emit(SUDO_PROMPT_RESOLVED_EVENT, res);
+                }
+            }));
+
+            let app_for_mirror = app.handle().clone();
+            let backend = Arc::new(SessionManagerMcpBackend::new(
+                sessions_for_mcp,
+                Arc::clone(&approvals_for_setup),
+                Arc::clone(&sudo_for_setup),
+                Arc::new(move |payload| {
+                    let _ = app_for_mirror.emit(AI_MIRROR_EVENT, payload);
+                }),
+            ));
+            match tauri::async_runtime::block_on(McpServer::start(backend)) {
+                Ok(server) => {
+                    if let Ok(mut guard) = mcp_for_setup.lock() {
+                        *guard = Some(server);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!("Failed to start Internal MCP Server: {err}");
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -97,7 +160,10 @@ pub fn run() {
             commands::sessions::session_resize,
             commands::sessions::session_close,
             commands::sessions::session_list,
+            commands::sessions::session_list_active_ssh,
+            commands::sessions::session_set_ai_policy,
             commands::sessions::telemetry_get_snapshot,
+            commands::sessions::mcp_get_status,
             commands::sftp::sftp_status,
             commands::sftp::sftp_list_dir,
             commands::sftp::sftp_read_file,
@@ -112,7 +178,11 @@ pub fn run() {
             commands::macros::macros_list,
             commands::macros::macros_create,
             commands::macros::macros_update,
-            commands::macros::macros_delete
+            commands::macros::macros_delete,
+            commands::ai::ai_list_pending_approvals,
+            commands::ai::ai_resolve_approval,
+            commands::ai::ai_list_pending_sudo_prompts,
+            commands::ai::ai_resolve_sudo_prompt
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
