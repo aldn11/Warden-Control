@@ -143,4 +143,28 @@ describe("WC-007 SftpPanel", () => {
     await user.click(screen.getByRole("button", { name: "Delete" }));
     expect(props.onDeleteEntry).toHaveBeenCalledWith(BASE_ENTRIES[1]);
   });
+
+  it("navigates back and forward via toolbar buttons and mouse side buttons (3 and 4)", async () => {
+    const user = userEvent.setup();
+    const onGoBack = vi.fn();
+    const onGoForward = vi.fn();
+    const props = createProps({
+      canGoBack: true,
+      canGoForward: true,
+      onGoBack,
+      onGoForward,
+    });
+    render(<SftpPanel {...props} />);
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Forward" }));
+    expect(onGoBack).toHaveBeenCalledTimes(1);
+    expect(onGoForward).toHaveBeenCalledTimes(1);
+
+    const dropZone = screen.getByTestId("sftp-drop-zone");
+    fireEvent.mouseDown(dropZone, { button: 3 });
+    fireEvent.mouseDown(dropZone, { button: 4 });
+    expect(onGoBack).toHaveBeenCalledTimes(2);
+    expect(onGoForward).toHaveBeenCalledTimes(2);
+  });
 });

@@ -21,24 +21,24 @@ describe("WC-005 BookmarkModal", () => {
     );
 
     // Default SSH port is 22
-    expect(screen.getByLabelText("Porta")).toHaveValue(22);
+    expect(screen.getByLabelText("Port")).toHaveValue(22);
 
     // Switching to RDP updates default port to 3389 and disables save (V2+)
     await user.click(screen.getByRole("button", { name: /RDP/i }));
-    expect(screen.getByLabelText("Porta")).toHaveValue(3389);
+    expect(screen.getByLabelText("Port")).toHaveValue(3389);
     expect(
-      screen.getByRole("button", { name: "Criar Bookmark" }),
+      screen.getByRole("button", { name: "Create Bookmark" }),
     ).toBeDisabled();
 
     // Switching back to SSH sets 22, and user can edit to 8022 (e.g. Termux)
     await user.click(screen.getByRole("button", { name: /^SSH$/i }));
-    expect(screen.getByLabelText("Porta")).toHaveValue(22);
+    expect(screen.getByLabelText("Port")).toHaveValue(22);
 
-    await user.type(screen.getByLabelText("Nome do Bookmark"), "Termux");
+    await user.type(screen.getByLabelText("Bookmark Name"), "Termux");
     await user.type(screen.getByLabelText("Host / IP"), "192.168.1.50");
-    await user.clear(screen.getByLabelText("Porta"));
-    await user.type(screen.getByLabelText("Porta"), "8022");
-    await user.click(screen.getByRole("button", { name: "Criar Bookmark" }));
+    await user.clear(screen.getByLabelText("Port"));
+    await user.type(screen.getByLabelText("Port"), "8022");
+    await user.click(screen.getByRole("button", { name: "Create Bookmark" }));
 
     expect(onSave).toHaveBeenCalledWith(
       {

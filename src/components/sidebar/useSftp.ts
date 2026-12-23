@@ -113,13 +113,34 @@ export function useSftp(activeSession: SessionTab | null) {
   const [lastDownloadNotice, setLastDownloadNotice] = useState<string | null>(
     null,
   );
+  const [history, setHistory] = useState<string[]>([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
 
   const followFolderRef = useRef(followFolder);
   followFolderRef.current = followFolder;
   const mockFsRef = useRef<MockFsState>(createInitialMockFs());
+  const dismissedTransfersRef = useRef<Set<string>>(new Set());
+  const historyRef = useRef<string[]>([]);
+  const historyIndexRef = useRef(-1);
+
+  const syncHistory = useCallback((nextHistory: string[], nextIndex: number) => {
+    historyRef.current = nextHistory;
+    historyIndexRef.current = nextIndex;
+    setHistory(nextHistory);
+    setHistoryIndex(nextIndex);
+  }, []);
+
+  type HistoryMode =
+    | { kind: "push" }
+    | { kind: "replace" }
+    | { kind: "jump"; index: number }
+    | { kind: "none" };
 
   const listDirectory = useCallback(
-    async (targetPath?: string) => {
+    async (
+      targetPath?: string,
+      historyMode: HistoryMode = { kind: "push" },
+    ) => {
       if (!sessionId || !isRemoteSession) {
         setAvailable(false);
         setEntries([]);
@@ -166,6 +187,27 @@ export function useSftp(activeSession: SessionTab | null) {
         );
         setCurrentPath(listing.path);
         setEntries(listing.entries);
+
+        if (historyMode.kind === "replace") {
+          syncHistory([listing.path], 0);
+        } else if (historyMode.kind === "push") {
+          const currentHistory = historyRef.current;
+          const currentIdx = historyIndexRef.current;
+          if (currentIdx < 0 || currentHistory[currentIdx] !== listing.path) {
+            const base =
+              currentIdx >= 0 ? currentHistory.slice(0, currentIdx + 1) : [];
+            const next = [...base, listing.path];
+            syncHistory(next, next.length - 1);
+          }
+        } else if (historyMode.kind === "jump") {
+          const currentHistory = historyRef.current;
+          if (
+            historyMode.index >= 0 &&
+            historyMode.index < currentHistory.length
+          ) {
+            syncHistory(currentHistory, historyMode.index);
+          }
+        }
       } catch (err) {
         setAvailable(false);
         setError(extractError(err));
@@ -173,7 +215,7 @@ export function useSftp(activeSession: SessionTab | null) {
         setLoading(false);
       }
     },
-    [sessionId, isRemoteSession],
+    [sessionId, isRemoteSession, syncHistory],
   );
 
   useEffect(() => {
@@ -181,10 +223,12 @@ export function useSftp(activeSession: SessionTab | null) {
       setAvailable(false);
       setEntries([]);
       setError(null);
+      syncHistory([], -1);
       return;
     }
-    void listDirectory();
-  }, [sessionId, isRemoteSession, listDirectory]);
+    syncHistory([], -1);
+    void listDirectory(undefined, { kind: "replace" });
+  }, [sessionId, isRemoteSession, listDirectory, syncHistory]);
 
   // Listen for Follow Folder CWD events from OSC 7 or cd heuristic
   useEffect(() => {
@@ -230,6 +274,9 @@ export function useSftp(activeSession: SessionTab | null) {
         if (!active || payload.sessionId !== sessionId) {
           return;
         }
+        if (dismissedTransfersRef.current.has(payload.transferId)) {
+          return;
+        }
         setTransfers((prev) => {
           const exists = prev.some((t) => t.transferId === payload.transferId);
           if (exists) {
@@ -256,12 +303,38 @@ export function useSftp(activeSession: SessionTab | null) {
 
   const goUp = useCallback(() => {
     const parent = parentRemotePath(currentPath);
-    void listDirectory(parent);
+    void listDirectory(parent, { kind: "push" });
   }, [currentPath, listDirectory]);
 
+  const goBack = useCallback(() => {
+    const currentIdx = historyIndexRef.current;
+    if (currentIdx <= 0) return;
+    const nextIndex = currentIdx - 1;
+    const target = historyRef.current[nextIndex];
+    if (!target) return;
+    void listDirectory(target, { kind: "jump", index: nextIndex });
+  }, [listDirectory]);
+
+  const goForward = useCallback(() => {
+    const currentIdx = historyIndexRef.current;
+    const currentHistory = historyRef.current;
+    if (currentIdx < 0 || currentIdx >= currentHistory.length - 1) return;
+    const nextIndex = currentIdx + 1;
+    const target = currentHistory[nextIndex];
+    if (!target) return;
+    void listDirectory(target, { kind: "jump", index: nextIndex });
+  }, [listDirectory]);
+
   const refresh = useCallback(() => {
-    void listDirectory(currentPath);
+    void listDirectory(currentPath, { kind: "none" });
   }, [currentPath, listDirectory]);
+
+  const navigate = useCallback(
+    async (path: string) => {
+      await listDirectory(path, { kind: "push" });
+    },
+    [listDirectory],
+  );
 
   const uploadFiles = useCallback(
     async (files: FileList | File[]) => {
@@ -365,6 +438,7 @@ export function useSftp(activeSession: SessionTab | null) {
       setError(null);
       setLastDownloadNotice(null);
 
+      const transferId = crypto.randomUUID();
       try {
         let downloadedViaMock = false;
         const savedPath = await invokeOrDevMock<string>(
@@ -373,10 +447,10 @@ export function useSftp(activeSession: SessionTab | null) {
             sessionId,
             remotePath: entry.path,
             localPath: null,
+            transferId,
           },
           () => {
             downloadedViaMock = true;
-            const transferId = crypto.randomUUID();
             const progressItem: SftpTransferProgress = {
               transferId,
               sessionId,
@@ -398,7 +472,10 @@ export function useSftp(activeSession: SessionTab | null) {
             : `Saved to ${savedPath}`,
         );
       } catch (err) {
-        setError(extractError(err));
+        const msg = extractError(err);
+        if (!msg.toLowerCase().includes("transfer cancelled")) {
+          setError(msg);
+        }
       }
     },
     [sessionId, isRemoteSession],
@@ -587,6 +664,39 @@ export function useSftp(activeSession: SessionTab | null) {
     [sessionId, isRemoteSession, currentPath, listDirectory],
   );
 
+  const cancelTransfer = useCallback((transferId: string) => {
+    dismissedTransfersRef.current.add(transferId);
+    setTransfers((prev) => prev.filter((t) => t.transferId !== transferId));
+    void invokeOrDevMock<boolean>(
+      "sftp_cancel_transfer",
+      { transferId },
+      () => true,
+    ).catch(() => {
+      // Ignore if already finished
+    });
+  }, []);
+
+  const clearTransfers = useCallback(() => {
+    setTransfers((prev) => {
+      for (const tr of prev) {
+        dismissedTransfersRef.current.add(tr.transferId);
+      }
+      return [];
+    });
+    if (sessionId) {
+      void invokeOrDevMock<number>(
+        "sftp_cancel_session_transfers",
+        { sessionId },
+        () => 0,
+      ).catch(() => {
+        // Ignore if session closed
+      });
+    }
+  }, [sessionId]);
+
+  const canGoBack = historyIndex > 0;
+  const canGoForward = historyIndex >= 0 && historyIndex < history.length - 1;
+
   return {
     isRemoteSession,
     available,
@@ -597,9 +707,13 @@ export function useSftp(activeSession: SessionTab | null) {
     followFolder,
     transfers,
     lastDownloadNotice,
+    canGoBack,
+    canGoForward,
     toggleFollowFolder: () => setFollowFolder((prev) => !prev),
-    navigate: listDirectory,
+    navigate,
     goUp,
+    goBack,
+    goForward,
     refresh,
     uploadFiles,
     uploadLocalPaths,
@@ -610,7 +724,8 @@ export function useSftp(activeSession: SessionTab | null) {
     deleteEntry,
     readFile,
     saveFile,
-    clearTransfers: () => setTransfers([]),
+    cancelTransfer,
+    clearTransfers,
     clearDownloadNotice: () => setLastDownloadNotice(null),
   };
 }

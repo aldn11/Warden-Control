@@ -13,6 +13,7 @@ export interface ActiveSessionInfo {
   port: number;
   status: SessionStatus;
   aiPolicy: AiAccessPolicy;
+  aiAllowedRoot?: string | null;
 }
 
 export interface SessionTab extends ActiveSessionInfo {
@@ -33,4 +34,5 @@ export interface SessionStatusPayload {
 export interface SessionPolicyPayload {
   sessionId: string;
   aiPolicy: AiAccessPolicy;
+  aiAllowedRoot?: string | null;
 }

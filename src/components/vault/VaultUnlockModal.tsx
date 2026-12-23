@@ -29,11 +29,11 @@ export function VaultUnlockModal({
     setLocalError(null);
 
     if (password.length < 4) {
-      setLocalError("A Senha Mestra deve ter pelo menos 4 caracteres.");
+      setLocalError("Master Password must be at least 4 characters.");
       return;
     }
     if (!initialized && password !== confirmPassword) {
-      setLocalError("As senhas informadas não coincidem.");
+      setLocalError("Passwords do not match.");
       return;
     }
 
@@ -56,7 +56,7 @@ export function VaultUnlockModal({
     setRestoreFeedback(null);
     const trimmed = backupPath.trim();
     if (!trimmed) {
-      setLocalError("Informe o caminho do arquivo de backup (.db).");
+      setLocalError("Enter the backup file path (.db).");
       return;
     }
     setSubmitting(true);
@@ -66,7 +66,7 @@ export function VaultUnlockModal({
         setBackupPath("");
         setRestoreOpen(false);
         setRestoreFeedback(
-          "Backup restaurado com sucesso. Digite a Senha Mestra para desbloquear.",
+          "Backup restored successfully. Enter your Master Password to unlock.",
         );
       }
     } finally {
@@ -80,7 +80,7 @@ export function VaultUnlockModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={initialized ? "Desbloquear Cofre" : "Criar Cofre"}
+      aria-label={initialized ? "Unlock Vault" : "Create Vault"}
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: "var(--wc-bg)" }}
     >
@@ -104,12 +104,12 @@ export function VaultUnlockModal({
           )}
           <div>
             <h1 className="text-sm font-semibold">
-              {initialized ? "Desbloquear Cofre" : "Criar Novo Cofre"}
+              {initialized ? "Unlock Vault" : "Create New Vault"}
             </h1>
             <p className="text-[11px]" style={{ color: "var(--wc-fg-muted)" }}>
               {initialized
-                ? "Digite sua Senha Mestra para acessar credenciais e sessões."
-                : "Defina uma Senha Mestra para proteger suas credenciais com AES-256-GCM."}
+                ? "Enter your Master Password to access credentials and sessions."
+                : "Set a Master Password to protect your credentials with AES-256-GCM."}
             </p>
           </div>
         </div>
@@ -120,7 +120,7 @@ export function VaultUnlockModal({
               htmlFor="vault-master-password"
               className="mb-1 block text-xs font-medium"
             >
-              Senha Mestra
+              Master Password
             </label>
             <div className="relative">
               <KeyRound
@@ -134,7 +134,7 @@ export function VaultUnlockModal({
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Digite a Senha Mestra"
+                placeholder="Enter Master Password"
                 className="w-full rounded border py-1.5 pl-8 pr-3 text-xs outline-none"
                 style={{
                   backgroundColor: "var(--wc-bg)",
@@ -151,7 +151,7 @@ export function VaultUnlockModal({
                 htmlFor="vault-confirm-password"
                 className="mb-1 block text-xs font-medium"
               >
-                Confirmar Senha Mestra
+                Confirm Master Password
               </label>
               <input
                 id="vault-confirm-password"
@@ -159,7 +159,7 @@ export function VaultUnlockModal({
                 required
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Repita a Senha Mestra"
+                placeholder="Repeat Master Password"
                 className="w-full rounded border px-3 py-1.5 text-xs outline-none"
                 style={{
                   backgroundColor: "var(--wc-bg)",
@@ -206,10 +206,10 @@ export function VaultUnlockModal({
             }}
           >
             {submitting
-              ? "Processando..."
+              ? "Processing..."
               : initialized
-                ? "Desbloquear"
-                : "Criar Cofre"}
+                ? "Unlock"
+                : "Create Vault"}
           </button>
 
           <div
@@ -232,7 +232,7 @@ export function VaultUnlockModal({
                 }}
               >
                 <Upload className="h-3.5 w-3.5" />
-                <span>Restaurar backup</span>
+                <span>Restore backup</span>
               </button>
             ) : (
               <div className="space-y-2">
@@ -240,14 +240,14 @@ export function VaultUnlockModal({
                   htmlFor="vault-restore-backup-path"
                   className="block text-[11px] font-medium"
                 >
-                  Caminho do arquivo de backup (.db)
+                  Backup file path (.db)
                 </label>
                 <input
                   id="vault-restore-backup-path"
                   type="text"
                   value={backupPath}
                   onChange={(e) => setBackupPath(e.target.value)}
-                  placeholder="/caminho/para/warden-backup.db"
+                  placeholder="/path/to/warden-backup.db"
                   className="w-full rounded border px-2.5 py-1.5 font-mono-terminal text-xs outline-none"
                   style={{
                     backgroundColor: "var(--wc-bg)",
@@ -267,7 +267,7 @@ export function VaultUnlockModal({
                     }}
                   >
                     <Upload className="h-3.5 w-3.5" />
-                    <span>Importar Cofre</span>
+                    <span>Import Vault</span>
                   </button>
                   <button
                     type="button"
@@ -282,7 +282,7 @@ export function VaultUnlockModal({
                       color: "var(--wc-fg-muted)",
                     }}
                   >
-                    Cancelar
+                    Cancel
                   </button>
                 </div>
               </div>

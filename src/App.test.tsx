@@ -7,13 +7,13 @@ describe("WC-001 Base Layout", () => {
   it("renders sidebar tabs, terminal workspace, and telemetry bar", () => {
     render(<App />);
 
-    expect(screen.getByRole("tab", { name: "Sessões" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Sessions" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(screen.getByRole("tab", { name: "SFTP" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Macros" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Área de terminais")).toBeInTheDocument();
+    expect(screen.getByLabelText("Terminal workspace")).toBeInTheDocument();
     expect(screen.getByLabelText("Telemetry bar")).toBeInTheDocument();
   });
 
@@ -29,11 +29,11 @@ describe("WC-001 Base Layout", () => {
 
     // Ctrl+B must pass through to terminal (tmux prefix) without collapsing sidebar
     await user.keyboard("{Control>}b{/Control}");
-    expect(screen.getByLabelText("Barra lateral")).toBeInTheDocument();
+    expect(screen.getByLabelText("Sidebar")).toBeInTheDocument();
 
     // Ctrl+Shift+B toggles sidebar collapse
     await user.keyboard("{Control>}{Shift>}B{/Shift}{/Control}");
-    expect(screen.getByLabelText("Barra lateral recolhida")).toBeInTheDocument();
+    expect(screen.getByLabelText("Collapsed sidebar")).toBeInTheDocument();
 
     await user.keyboard("{Control>}3{/Control}");
     expect(screen.getByRole("tab", { name: "Macros" })).toHaveAttribute(

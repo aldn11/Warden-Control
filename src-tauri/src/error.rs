@@ -3,31 +3,31 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("Erro interno: {0}")]
+    #[error("Internal error: {0}")]
     Internal(String),
 
-    #[error("Entrada inválida: {0}")]
+    #[error("Invalid input: {0}")]
     Validation(String),
 
-    #[error("Não encontrado: {0}")]
+    #[error("Not found: {0}")]
     NotFound(String),
 
-    #[error("Cofre bloqueado")]
+    #[error("Vault is locked")]
     VaultLocked,
 
-    #[error("Senha mestra inválida")]
+    #[error("Invalid Master Password")]
     InvalidMasterPassword,
 
-    #[error("Erro de criptografia: {0}")]
+    #[error("Cryptography error: {0}")]
     Crypto(String),
 
-    #[error("Erro de armazenamento: {0}")]
+    #[error("Storage error: {0}")]
     Storage(String),
 
-    #[error("Erro de conexão: {0}")]
+    #[error("Connection error: {0}")]
     Connection(String),
 
-    #[error("Erro de I/O: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -75,9 +75,9 @@ mod tests {
 
     #[test]
     fn serializes_error_with_code_and_message() {
-        let err = AppError::Validation("porta fora do intervalo".to_string());
+        let err = AppError::Validation("port out of range".to_string());
         let json = serde_json::to_value(&err).expect("serialize AppError");
         assert_eq!(json["code"], "VALIDATION");
-        assert_eq!(json["message"], "Entrada inválida: porta fora do intervalo");
+        assert_eq!(json["message"], "Invalid input: port out of range");
     }
 }

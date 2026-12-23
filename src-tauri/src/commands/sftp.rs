@@ -63,6 +63,7 @@ pub async fn sftp_upload_bytes(
     remote_dir: String,
     file_name: String,
     bytes: Vec<u8>,
+    transfer_id: Option<String>,
 ) -> AppResult<String> {
     let trimmed_name = file_name.trim();
     if trimmed_name.is_empty()
@@ -76,27 +77,37 @@ pub async fn sftp_upload_bytes(
     }
     let client = sessions.0.get_sftp_client(&session_id)?;
     let remote_path = join_remote_path(&remote_dir, trimmed_name);
-    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let transfer_id = transfer_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let total_bytes = bytes.len() as u64;
+    let cancel_flag = sessions.0.register_transfer(&transfer_id, &session_id);
 
     let result = client
-        .upload_bytes(&remote_path, &bytes, |transferred, total| {
-            let _ = app.emit(
-                SFTP_TRANSFER_PROGRESS_EVENT,
-                SftpTransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    direction: SftpTransferDirection::Upload,
-                    file_name: trimmed_name.to_string(),
-                    remote_path: remote_path.clone(),
-                    bytes_transferred: transferred,
-                    total_bytes: total,
-                    done: false,
-                    error: None,
-                },
-            );
-        })
+        .upload_bytes(
+            &remote_path,
+            &bytes,
+            Some(&cancel_flag),
+            |transferred, total| {
+                let _ = app.emit(
+                    SFTP_TRANSFER_PROGRESS_EVENT,
+                    SftpTransferProgress {
+                        transfer_id: transfer_id.clone(),
+                        session_id: session_id.clone(),
+                        direction: SftpTransferDirection::Upload,
+                        file_name: trimmed_name.to_string(),
+                        remote_path: remote_path.clone(),
+                        bytes_transferred: transferred,
+                        total_bytes: total,
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        )
         .await;
+
+    sessions.0.finish_transfer(&transfer_id);
 
     let _ = app.emit(
         SFTP_TRANSFER_PROGRESS_EVENT,
@@ -124,6 +135,7 @@ pub async fn sftp_upload_local_file(
     session_id: String,
     local_path: String,
     remote_dir: String,
+    transfer_id: Option<String>,
 ) -> AppResult<String> {
     let local = PathBuf::from(&local_path);
     let file_name = local
@@ -134,28 +146,38 @@ pub async fn sftp_upload_local_file(
 
     let client = sessions.0.get_sftp_client(&session_id)?;
     let remote_path = join_remote_path(&remote_dir, &file_name);
-    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let transfer_id = transfer_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut last_total = 0u64;
+    let cancel_flag = sessions.0.register_transfer(&transfer_id, &session_id);
 
     let result = client
-        .upload_local_file(&local, &remote_path, |transferred, total| {
-            last_total = total;
-            let _ = app.emit(
-                SFTP_TRANSFER_PROGRESS_EVENT,
-                SftpTransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    direction: SftpTransferDirection::Upload,
-                    file_name: file_name.clone(),
-                    remote_path: remote_path.clone(),
-                    bytes_transferred: transferred,
-                    total_bytes: total,
-                    done: false,
-                    error: None,
-                },
-            );
-        })
+        .upload_local_file(
+            &local,
+            &remote_path,
+            Some(&cancel_flag),
+            |transferred, total| {
+                last_total = total;
+                let _ = app.emit(
+                    SFTP_TRANSFER_PROGRESS_EVENT,
+                    SftpTransferProgress {
+                        transfer_id: transfer_id.clone(),
+                        session_id: session_id.clone(),
+                        direction: SftpTransferDirection::Upload,
+                        file_name: file_name.clone(),
+                        remote_path: remote_path.clone(),
+                        bytes_transferred: transferred,
+                        total_bytes: total,
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        )
         .await;
+
+    sessions.0.finish_transfer(&transfer_id);
 
     let _ = app.emit(
         SFTP_TRANSFER_PROGRESS_EVENT,
@@ -183,6 +205,7 @@ pub async fn sftp_download_file(
     session_id: String,
     remote_path: String,
     local_path: Option<String>,
+    transfer_id: Option<String>,
 ) -> AppResult<String> {
     let client = sessions.0.get_sftp_client(&session_id)?;
     let file_name = remote_path
@@ -202,28 +225,38 @@ pub async fn sftp_download_file(
         }
     };
 
-    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let transfer_id = transfer_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut last_total = 0u64;
+    let cancel_flag = sessions.0.register_transfer(&transfer_id, &session_id);
 
     let result = client
-        .download_to_local_file(&remote_path, &dest, |transferred, total| {
-            last_total = total;
-            let _ = app.emit(
-                SFTP_TRANSFER_PROGRESS_EVENT,
-                SftpTransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    direction: SftpTransferDirection::Download,
-                    file_name: file_name.clone(),
-                    remote_path: remote_path.clone(),
-                    bytes_transferred: transferred,
-                    total_bytes: total,
-                    done: false,
-                    error: None,
-                },
-            );
-        })
+        .download_to_local_file(
+            &remote_path,
+            &dest,
+            Some(&cancel_flag),
+            |transferred, total| {
+                last_total = total;
+                let _ = app.emit(
+                    SFTP_TRANSFER_PROGRESS_EVENT,
+                    SftpTransferProgress {
+                        transfer_id: transfer_id.clone(),
+                        session_id: session_id.clone(),
+                        direction: SftpTransferDirection::Download,
+                        file_name: file_name.clone(),
+                        remote_path: remote_path.clone(),
+                        bytes_transferred: transferred,
+                        total_bytes: total,
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        )
         .await;
+
+    sessions.0.finish_transfer(&transfer_id);
 
     let _ = app.emit(
         SFTP_TRANSFER_PROGRESS_EVENT,
@@ -242,6 +275,19 @@ pub async fn sftp_download_file(
 
     result?;
     Ok(dest.display().to_string())
+}
+
+#[tauri::command]
+pub fn sftp_cancel_transfer(sessions: State<'_, SessionManagerState>, transfer_id: String) -> bool {
+    sessions.0.cancel_transfer(&transfer_id)
+}
+
+#[tauri::command]
+pub fn sftp_cancel_session_transfers(
+    sessions: State<'_, SessionManagerState>,
+    session_id: String,
+) -> usize {
+    sessions.0.cancel_session_transfers(&session_id)
 }
 
 #[tauri::command]

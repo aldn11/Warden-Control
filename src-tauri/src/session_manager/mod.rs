@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,7 @@ pub struct ActiveSessionInfo {
     pub port: u16,
     pub status: SessionStatus,
     pub ai_policy: AiAccessPolicy,
+    pub ai_allowed_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +79,7 @@ pub struct SessionStatusPayload {
 pub struct SessionPolicyPayload {
     pub session_id: String,
     pub ai_policy: AiAccessPolicy,
+    pub ai_allowed_root: Option<String>,
 }
 
 fn short_id_from_uuid(session_id: &str) -> String {
@@ -116,6 +119,7 @@ struct ManagedSession {
 #[derive(Default)]
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, ManagedSession>>,
+    active_transfers: Mutex<HashMap<String, (String, Arc<AtomicBool>)>>,
     approval_queue: Option<Arc<ApprovalQueue>>,
     sudo_queue: Option<Arc<SudoPromptQueue>>,
 }
@@ -128,6 +132,7 @@ impl SessionManager {
     pub fn with_approval_queue(approval_queue: Arc<ApprovalQueue>) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            active_transfers: Mutex::new(HashMap::new()),
             approval_queue: Some(approval_queue),
             sudo_queue: None,
         }
@@ -139,9 +144,50 @@ impl SessionManager {
     ) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            active_transfers: Mutex::new(HashMap::new()),
             approval_queue: Some(approval_queue),
             sudo_queue: Some(sudo_queue),
         }
+    }
+
+    pub fn register_transfer(&self, transfer_id: &str, session_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.active_transfers.lock() {
+            guard.insert(
+                transfer_id.to_string(),
+                (session_id.to_string(), Arc::clone(&flag)),
+            );
+        }
+        flag
+    }
+
+    pub fn finish_transfer(&self, transfer_id: &str) {
+        if let Ok(mut guard) = self.active_transfers.lock() {
+            guard.remove(transfer_id);
+        }
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: &str) -> bool {
+        if let Ok(guard) = self.active_transfers.lock() {
+            if let Some((_, flag)) = guard.get(transfer_id) {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cancel_session_transfers(&self, session_id: &str) -> usize {
+        let mut count = 0;
+        if let Ok(guard) = self.active_transfers.lock() {
+            for (sid, flag) in guard.values() {
+                if sid == session_id {
+                    flag.store(true, Ordering::Relaxed);
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -177,6 +223,7 @@ impl SessionManager {
             status: SessionStatus::Connected,
             // Inviolable rule: every Active Session starts with AI policy OFF
             ai_policy: AiAccessPolicy::Off,
+            ai_allowed_root: None,
         };
 
         let mut guard = self
@@ -375,6 +422,7 @@ impl SessionManager {
             status: SessionStatus::Connected,
             // Inviolable rule: every Active Session starts with AI policy OFF
             ai_policy: AiAccessPolicy::Off,
+            ai_allowed_root: None,
         };
 
         let mut guard = self
@@ -438,6 +486,7 @@ impl SessionManager {
             port: bookmark.port,
             status: SessionStatus::Connected,
             ai_policy: AiAccessPolicy::Off,
+            ai_allowed_root: None,
         };
 
         let mut guard = self
@@ -703,6 +752,50 @@ impl SessionManager {
         Ok(updated)
     }
 
+    pub fn set_ai_allowed_root(
+        &self,
+        session_id_or_short: &str,
+        allowed_root: Option<String>,
+    ) -> AppResult<ActiveSessionInfo> {
+        let normalized = match allowed_root {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if trimmed.contains('\0') {
+                        return Err(AppError::Validation(
+                            "Allowed AI folder path cannot contain NUL bytes".to_string(),
+                        ));
+                    }
+                    if !trimmed.starts_with('/') {
+                        return Err(AppError::Validation(
+                            "Allowed AI folder path must be an absolute path".to_string(),
+                        ));
+                    }
+                    Some(crate::security::normalize_posix_path(trimmed))
+                }
+            }
+            None => None,
+        };
+
+        let session_id = self.resolve_session_id(session_id_or_short)?;
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::Internal("SessionManager lock poisoned".to_string()))?;
+        let session = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("Active session not found: {session_id}")))?;
+        if session.info.protocol != ProtocolKind::Ssh && normalized.is_some() {
+            return Err(AppError::Validation(
+                "AI folder scope can only be configured on SSH sessions".to_string(),
+            ));
+        }
+        session.info.ai_allowed_root = normalized;
+        Ok(session.info.clone())
+    }
+
     pub fn get_sftp_client(&self, session_id: &str) -> AppResult<Arc<SftpClient>> {
         let guard = self
             .sessions
@@ -815,6 +908,7 @@ mod tests {
             port: 22,
             status: SessionStatus::Connected,
             ai_policy: AiAccessPolicy::Off,
+            ai_allowed_root: None,
         };
         let mut guard = manager.sessions.lock().expect("lock");
         guard.insert(

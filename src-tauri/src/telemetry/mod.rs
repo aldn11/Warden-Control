@@ -12,7 +12,8 @@ pub const TELEMETRY_UPDATE_EVENT: &str = "telemetry-update";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const POLL_TIMEOUT: Duration = Duration::from_secs(4);
-const POLL_INTERVAL: Duration = Duration::from_millis(2500);
+const INITIAL_DELTA_INTERVAL: Duration = Duration::from_millis(350);
+const POLL_INTERVAL: Duration = Duration::from_millis(2000);
 
 pub const HOST_PROBE_COMMAND: &str =
     "if [ -n \"$TERMUX_VERSION\" ] || [ -d /data/data/com.termux ]; then echo TERMUX; elif [ -r /proc/stat ] && [ -r /proc/meminfo ]; then echo LINUX; elif uname -s 2>/dev/null | grep -qiE 'mingw|msys|cygwin|windows'; then echo WINDOWS; else uname -s 2>/dev/null || echo UNKNOWN; fi";
@@ -141,6 +142,7 @@ pub fn spawn_telemetry_collector(
                 };
                 let mut delta = TelemetryDeltaState::default();
                 let mut consecutive_failures: u8 = 0;
+                let mut is_first_sample = true;
 
                 loop {
                     if *stop_rx.borrow() {
@@ -176,8 +178,15 @@ pub fn spawn_telemetry_collector(
                         }
                     }
 
+                    let sleep_duration = if is_first_sample {
+                        is_first_sample = false;
+                        INITIAL_DELTA_INTERVAL
+                    } else {
+                        POLL_INTERVAL
+                    };
+
                     tokio::select! {
-                        _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                        _ = tokio::time::sleep(sleep_duration) => {}
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() {
                                 break;

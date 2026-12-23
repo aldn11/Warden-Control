@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Warden Control
+GenericName=Remote Session Manager
+Comment=Linux-first remote session manager and secure MCP control plane for AI agents
+Exec=warden-control
+Icon=warden-control
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=ssh;sftp;terminal;remote;mcp;ai;omarchy;mobaxterm;
+StartupWMClass=warden-control
+StartupNotify=true

@@ -16,9 +16,9 @@ interface CredentialsModalProps {
 }
 
 const AUTH_LABELS: Record<CredentialAuthKind, string> = {
-  password: "Senha",
-  local_key_path: "Chave SSH Local",
-  imported_key: "Chave Privada Importada",
+  password: "Password",
+  local_key_path: "Local SSH Key",
+  imported_key: "Imported Private Key",
 };
 
 export function CredentialsModal({
@@ -91,7 +91,7 @@ export function CredentialsModal({
     event.preventDefault();
     setFormError(null);
     if (!label.trim() || !username.trim()) {
-      setFormError("Apelido e usuário são obrigatórios.");
+      setFormError("Alias and username are required.");
       return;
     }
 
@@ -100,7 +100,7 @@ export function CredentialsModal({
       !password &&
       (!editingCredential || !keepingSameAuthKind)
     ) {
-      setFormError("Informe a senha para autenticação por senha.");
+      setFormError("Enter a password for password authentication.");
       return;
     }
 
@@ -109,7 +109,7 @@ export function CredentialsModal({
       !privateKeyPem.trim() &&
       (!editingCredential || !keepingSameAuthKind)
     ) {
-      setFormError("Informe o conteúdo da chave privada PEM.");
+      setFormError("Enter the PEM private key contents.");
       return;
     }
 
@@ -142,7 +142,7 @@ export function CredentialsModal({
       resetForm();
     } catch (err) {
       setFormError(
-        err instanceof Error ? err.message : "Erro ao salvar credencial.",
+        err instanceof Error ? err.message : "Failed to save credential.",
       );
     }
   };
@@ -151,7 +151,7 @@ export function CredentialsModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Lista de Usuários"
+      aria-label="User Credentials"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
@@ -170,14 +170,12 @@ export function CredentialsModal({
         >
           <div className="flex items-center gap-2">
             <Users className="h-4 w-4" style={{ color: "var(--wc-accent)" }} />
-            <h2 className="text-sm font-semibold">
-              Lista de Usuários (Credenciais)
-            </h2>
+            <h2 className="text-sm font-semibold">User Credentials</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fechar lista de usuários"
+            aria-label="Close user credentials"
             className="rounded p-1 hover:opacity-80"
             style={{ color: "var(--wc-fg-muted)" }}
           >
@@ -192,7 +190,7 @@ export function CredentialsModal({
                 className="text-xs font-medium"
                 style={{ color: "var(--wc-fg-muted)" }}
               >
-                Credenciais Salvas ({credentials.length})
+                Saved Credentials ({credentials.length})
               </span>
               {editingId && (
                 <button
@@ -202,7 +200,7 @@ export function CredentialsModal({
                   style={{ color: "var(--wc-accent)" }}
                 >
                   <Plus className="h-3 w-3" />
-                  Nova
+                  New
                 </button>
               )}
             </div>
@@ -215,7 +213,7 @@ export function CredentialsModal({
                   color: "var(--wc-fg-muted)",
                 }}
               >
-                Nenhuma credencial cadastrada ainda.
+                No credentials saved yet.
               </div>
             ) : (
               <ul className="space-y-1.5">
@@ -244,7 +242,7 @@ export function CredentialsModal({
                       <button
                         type="button"
                         onClick={() => startEdit(cred)}
-                        aria-label={`Editar ${cred.label}`}
+                        aria-label={`Edit ${cred.label}`}
                         className="rounded p-1 hover:opacity-80"
                         style={{ color: "var(--wc-fg-muted)" }}
                       >
@@ -253,7 +251,7 @@ export function CredentialsModal({
                       <button
                         type="button"
                         onClick={() => void onDelete(cred.id)}
-                        aria-label={`Excluir ${cred.label}`}
+                        aria-label={`Delete ${cred.label}`}
                         className="rounded p-1 hover:opacity-80"
                         style={{ color: "var(--wc-error)" }}
                       >
@@ -279,19 +277,19 @@ export function CredentialsModal({
                 className="h-3.5 w-3.5"
                 style={{ color: "var(--wc-accent)" }}
               />
-              <span>{editingId ? "Editar Credencial" : "Nova Credencial"}</span>
+              <span>{editingId ? "Edit Credential" : "New Credential"}</span>
             </div>
 
             <div>
               <label htmlFor="cred-label" className="mb-1 block text-[11px]">
-                Apelido
+                Alias
               </label>
               <input
                 id="cred-label"
                 type="text"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
-                placeholder="Ex: Servidor Prod"
+                placeholder="e.g. Prod Server"
                 className="w-full rounded border px-2 py-1 text-xs outline-none"
                 style={{
                   backgroundColor: "var(--wc-bg-elevated)",
@@ -303,14 +301,14 @@ export function CredentialsModal({
 
             <div>
               <label htmlFor="cred-username" className="mb-1 block text-[11px]">
-                Usuário
+                Username
               </label>
               <input
                 id="cred-username"
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="Ex: root ou deploy"
+                placeholder="e.g. root or deploy"
                 className="w-full rounded border px-2 py-1 text-xs outline-none"
                 style={{
                   backgroundColor: "var(--wc-bg-elevated)",
@@ -322,7 +320,7 @@ export function CredentialsModal({
 
             <div>
               <label htmlFor="cred-auth-kind" className="mb-1 block text-[11px]">
-                Autenticação
+                Authentication
               </label>
               <select
                 id="cred-auth-kind"
@@ -330,23 +328,23 @@ export function CredentialsModal({
                 onChange={(e) =>
                   setAuthKind(e.target.value as CredentialAuthKind)
                 }
-                className="w-full rounded border px-2 py-1 text-xs outline-none"
+                className="wc-select w-full rounded border px-2 py-1 text-xs outline-none"
                 style={{
-                  backgroundColor: "var(--wc-bg-elevated)",
+                  backgroundColor: "var(--wc-bg-surface)",
                   borderColor: "var(--wc-border)",
                   color: "var(--wc-fg)",
                 }}
               >
-                <option value="password">Senha</option>
-                <option value="local_key_path">Chave SSH Local (~/.ssh/...)</option>
-                <option value="imported_key">Importar Chave Privada (Cofre)</option>
+                <option value="password">Password</option>
+                <option value="local_key_path">Local SSH Key (~/.ssh/...)</option>
+                <option value="imported_key">Import Private Key (Vault)</option>
               </select>
             </div>
 
             {authKind === "password" && (
               <div>
                 <label htmlFor="cred-password" className="mb-1 block text-[11px]">
-                  Senha {keepingSameAuthKind ? "(deixe vazio para manter)" : ""}
+                  Password {keepingSameAuthKind ? "(leave blank to keep)" : ""}
                 </label>
                 <input
                   id="cred-password"
@@ -366,7 +364,7 @@ export function CredentialsModal({
             {authKind === "local_key_path" && (
               <div>
                 <label htmlFor="cred-key-path" className="mb-1 block text-[11px]">
-                  Caminho da Chave SSH
+                  SSH Key Path
                 </label>
                 <input
                   id="cred-key-path"
@@ -386,8 +384,8 @@ export function CredentialsModal({
             {authKind === "imported_key" && (
               <div>
                 <label htmlFor="cred-key-pem" className="mb-1 block text-[11px]">
-                  Chave Privada PEM{" "}
-                  {keepingSameAuthKind ? "(deixe vazio para manter)" : ""}
+                  PEM Private Key{" "}
+                  {keepingSameAuthKind ? "(leave blank to keep)" : ""}
                 </label>
                 <textarea
                   id="cred-key-pem"
@@ -413,8 +411,8 @@ export function CredentialsModal({
                 >
                   Passphrase{" "}
                   {editingCredential?.hasPassphrase && !removePassphrase
-                    ? "(deixe vazio para manter)"
-                    : "(opcional)"}
+                    ? "(leave blank to keep)"
+                    : "(optional)"}
                 </label>
                 <input
                   id="cred-passphrase"
@@ -447,7 +445,7 @@ export function CredentialsModal({
                       }}
                     />
                     <span style={{ color: "var(--wc-fg-muted)" }}>
-                      Remover passphrase salva
+                      Remove saved passphrase
                     </span>
                   </label>
                 )}
@@ -475,7 +473,7 @@ export function CredentialsModal({
                 color: "var(--wc-accent-fg)",
               }}
             >
-              {editingId ? "Salvar Alterações" : "Adicionar Credencial"}
+              {editingId ? "Save Changes" : "Add Credential"}
             </button>
           </form>
         </div>

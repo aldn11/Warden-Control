@@ -2,6 +2,7 @@ import {
   FolderTree,
   Plus,
   RefreshCw,
+  ScrollText,
   Server,
   SlidersHorizontal,
   Sparkles,
@@ -25,6 +26,7 @@ interface TerminalWorkspaceProps {
   tabs: ReadonlyArray<SessionTab>;
   activeTabId: string | null;
   activeTheme: ThemeDefinition;
+  terminalFontSize?: number;
   connectionError: string | null;
   highlightByTab?: Record<string, boolean>;
   highlightRules?: ReadonlyArray<HighlightRule>;
@@ -37,6 +39,10 @@ interface TerminalWorkspaceProps {
   onCloseTab: (id: string) => void;
   onReconnectTab: (tab: SessionTab) => void;
   onChangeAiPolicy?: (sessionId: string, policy: AiAccessPolicy) => void;
+  onChangeAiScope?: (sessionId: string, allowedRoot: string | null) => void;
+  activeSftpPath?: string | null;
+  onRunWardenContext?: (sessionId: string) => void;
+  onOpenAuditLog?: () => void;
   mcpStatus?: McpServerStatus;
   onNewLocalShell: () => void;
   onDismissError: () => void;
@@ -46,6 +52,7 @@ export function TerminalWorkspace({
   tabs,
   activeTabId,
   activeTheme,
+  terminalFontSize = 13,
   connectionError,
   highlightByTab = {},
   highlightRules = DEFAULT_HIGHLIGHT_RULES,
@@ -58,6 +65,10 @@ export function TerminalWorkspace({
   onCloseTab,
   onReconnectTab,
   onChangeAiPolicy,
+  onChangeAiScope,
+  activeSftpPath,
+  onRunWardenContext,
+  onOpenAuditLog,
   mcpStatus,
   onNewLocalShell,
   onDismissError,
@@ -69,7 +80,7 @@ export function TerminalWorkspace({
 
   return (
     <section
-      aria-label="Área de terminais"
+      aria-label="Terminal workspace"
       className="flex min-h-0 flex-1 flex-col"
       style={{ backgroundColor: "var(--wc-bg)" }}
     >
@@ -80,7 +91,7 @@ export function TerminalWorkspace({
           borderColor: "var(--wc-border)",
         }}
       >
-        <div role="tablist" aria-label="Abas de sessão" className="flex items-center gap-1">
+        <div role="tablist" aria-label="Session tabs" className="flex items-center gap-1">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
             const statusColor =
@@ -124,7 +135,7 @@ export function TerminalWorkspace({
                     e.stopPropagation();
                     onCloseTab(tab.id);
                   }}
-                  aria-label={`Fechar aba ${tab.label}`}
+                  aria-label={`Close tab ${tab.label}`}
                   className="rounded p-0.5 hover:opacity-80"
                 >
                   <X className="h-3 w-3" />
@@ -137,8 +148,8 @@ export function TerminalWorkspace({
         <button
           type="button"
           onClick={onNewLocalShell}
-          title={`Nova aba Shell Local (${APP_SHORTCUTS.newLocalShell})`}
-          aria-label="Nova aba Shell Local"
+          title={`New Local Shell tab (${APP_SHORTCUTS.newLocalShell})`}
+          aria-label="New Local Shell tab"
           className="rounded p-1 hover:opacity-80"
           style={{ color: "var(--wc-fg-muted)" }}
         >
@@ -151,12 +162,42 @@ export function TerminalWorkspace({
               sessionId={activeTab.id}
               shortId={activeTab.shortId}
               policy={activeTab.aiPolicy}
+              allowedRoot={activeTab.aiAllowedRoot ?? null}
+              currentPath={activeSftpPath ?? null}
               disabled={activeTab.status !== "connected"}
               onChange={(policy) => onChangeAiPolicy(activeTab.id, policy)}
+              onChangeScope={
+                onChangeAiScope
+                  ? (root) => onChangeAiScope(activeTab.id, root)
+                  : undefined
+              }
             />
           )}
           {activeTab && activeTab.protocol === "shell" && mcpStatus && (
-            <McpStatusBadge status={mcpStatus} />
+            <McpStatusBadge
+              status={mcpStatus}
+              onRunContextCommand={
+                onRunWardenContext
+                  ? () => onRunWardenContext(activeTab.id)
+                  : undefined
+              }
+            />
+          )}
+          {onOpenAuditLog && (
+            <button
+              type="button"
+              onClick={onOpenAuditLog}
+              title={`AI Action Audit Log (${APP_SHORTCUTS.openAuditLog})`}
+              aria-label="Open AI Action Audit Log"
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium hover:opacity-85"
+              style={{
+                backgroundColor: "var(--wc-bg-surface)",
+                color: "var(--wc-fg-muted)",
+              }}
+            >
+              <ScrollText className="h-3 w-3" />
+              <span>Audit Log</span>
+            </button>
           )}
           {activeTab && activeTab.protocol !== "sftp" && onToggleTabHighlight && (
             <button
@@ -212,7 +253,7 @@ export function TerminalWorkspace({
           <button
             type="button"
             onClick={onDismissError}
-            aria-label="Fechar aviso de erro"
+            aria-label="Dismiss error banner"
             className="rounded p-0.5 hover:opacity-80"
           >
             <X className="h-3.5 w-3.5" />
@@ -231,7 +272,7 @@ export function TerminalWorkspace({
           }}
         >
           <span>
-            Desconectado
+            Disconnected
             {activeTab.disconnectReason
               ? `: ${activeTab.disconnectReason}`
               : ""}
@@ -246,7 +287,7 @@ export function TerminalWorkspace({
             }}
           >
             <RefreshCw className="h-3 w-3" />
-            <span>Reconectar</span>
+            <span>Reconnect</span>
           </button>
         </div>
       )}
@@ -262,7 +303,7 @@ export function TerminalWorkspace({
               Warden Control
             </h1>
             <p className="text-xs" style={{ color: "var(--wc-fg-muted)" }}>
-              Dê double-click em um bookmark na barra lateral ou abra um Shell Local para iniciar.
+              Double-click a bookmark in the sidebar or open a Local Shell to get started.
             </p>
           </div>
           <button
@@ -275,16 +316,18 @@ export function TerminalWorkspace({
             }}
           >
             <Terminal className="h-3.5 w-3.5" />
-            <span>Abrir Shell Local</span>
+            <span>Open Local Shell</span>
           </button>
           <div
             className="flex flex-wrap items-center justify-center gap-3 text-[11px]"
             style={{ color: "var(--wc-fg-muted)" }}
           >
-            <span>{APP_SHORTCUTS.toggleSidebar}: Barra lateral</span>
-            <span>Ctrl+1/2/3: Abas laterais</span>
-            <span>{APP_SHORTCUTS.newLocalShell}: Novo Shell Local</span>
-            <span>{APP_SHORTCUTS.openThemes}: Temas</span>
+            <span>{APP_SHORTCUTS.toggleSidebar}: Sidebar</span>
+            <span>Ctrl+1/2/3: Sidebar tabs</span>
+            <span>{APP_SHORTCUTS.nextSession}: Switch session</span>
+            <span>{APP_SHORTCUTS.newLocalShell}: New Local Shell</span>
+            <span>{APP_SHORTCUTS.openThemes}: Themes</span>
+            <span>Ctrl+Wheel: Zoom</span>
           </div>
         </div>
       ) : (
@@ -347,6 +390,7 @@ export function TerminalWorkspace({
                 sessionId={tab.id}
                 active={tab.id === activeTabId}
                 theme={activeTheme}
+                fontSize={terminalFontSize}
                 highlightEnabled={highlightByTab[tab.id] ?? true}
                 highlightRules={highlightRules}
                 matchesMacroShortcut={matchesMacroShortcut}

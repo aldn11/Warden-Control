@@ -30,13 +30,13 @@ describe("WC-006 TerminalWorkspace", () => {
         port: 22,
         status: "disconnected",
         aiPolicy: "OFF",
-        disconnectReason: "Conexão encerrada pelo host remoto",
+        disconnectReason: "Connection closed by remote host",
       },
       {
         id: "s-2",
         shortId: "e5f60708",
         bookmarkId: null,
-        label: "Shell Local",
+        label: "Local Shell",
         protocol: "shell",
         host: "localhost",
         port: 0,
@@ -60,13 +60,13 @@ describe("WC-006 TerminalWorkspace", () => {
     );
 
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Desconectado: Conexão encerrada pelo host remoto",
+      "Disconnected: Connection closed by remote host",
     );
 
-    await user.click(screen.getByRole("button", { name: "Reconectar" }));
+    await user.click(screen.getByRole("button", { name: "Reconnect" }));
     expect(onReconnect).toHaveBeenCalledWith(tabs[0]);
 
-    await user.click(screen.getByRole("button", { name: "Fechar aba Shell Local" }));
+    await user.click(screen.getByRole("button", { name: "Close tab Local Shell" }));
     expect(onClose).toHaveBeenCalledWith("s-2");
   });
 

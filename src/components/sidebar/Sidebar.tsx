@@ -28,7 +28,7 @@ const TABS: ReadonlyArray<{
 }> = [
   {
     id: "sessions",
-    label: "Sessões",
+    label: "Sessions",
     shortcut: APP_SHORTCUTS.sidebarSessions,
     icon: Server,
   },
@@ -58,7 +58,7 @@ export function Sidebar({
   if (collapsed) {
     return (
       <aside
-        aria-label="Barra lateral recolhida"
+        aria-label="Collapsed sidebar"
         className="flex h-full w-10 shrink-0 flex-col items-center gap-2 border-r py-2"
         style={{
           backgroundColor: "var(--wc-bg-elevated)",
@@ -68,10 +68,10 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title={`Expandir barra lateral (${APP_SHORTCUTS.toggleSidebar})`}
-          aria-label="Expandir barra lateral"
+          title={`Expand sidebar (${APP_SHORTCUTS.toggleSidebar})`}
+          aria-label="Expand sidebar"
           className="rounded p-1.5 transition-colors hover:opacity-90"
-          style={{ color: "var(--wc-fg-muted)" }}
+          style={{ color: "var(--wc-fg)" }}
         >
           <PanelLeftOpen className="h-4 w-4" />
         </button>
@@ -110,21 +110,21 @@ export function Sidebar({
 
   return (
     <aside
-      aria-label="Barra lateral"
-      className="flex h-full w-64 shrink-0 flex-col border-r"
+      aria-label="Sidebar"
+      className="flex h-full w-72 shrink-0 flex-col border-r"
       style={{
         backgroundColor: "var(--wc-bg-elevated)",
         borderColor: "var(--wc-border)",
       }}
     >
       <div
-        className="flex items-center justify-between border-b px-2 py-1.5"
+        className="flex items-center justify-between gap-1 border-b px-2 py-1.5"
         style={{ borderColor: "var(--wc-border)" }}
       >
         <div
           role="tablist"
-          aria-label="Abas da barra lateral"
-          className="flex items-center gap-1"
+          aria-label="Sidebar tabs"
+          className="flex min-w-0 flex-1 items-center gap-1"
         >
           {TABS.map((tab) => {
             const Icon = tab.icon;
@@ -137,7 +137,7 @@ export function Sidebar({
                 aria-selected={isActive}
                 title={`${tab.label} (${tab.shortcut})`}
                 onClick={() => onSelectTab(tab.id)}
-                className="flex items-center gap-1.5 rounded px-2 py-1 text-xs font-medium transition-colors"
+                className="flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors"
                 style={{
                   backgroundColor: isActive
                     ? "var(--wc-bg-surface)"
@@ -145,7 +145,7 @@ export function Sidebar({
                   color: isActive ? "var(--wc-accent)" : "var(--wc-fg-muted)",
                 }}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span>{tab.label}</span>
               </button>
             );
@@ -154,10 +154,14 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title={`Recolher barra lateral (${APP_SHORTCUTS.toggleSidebar})`}
-          aria-label="Recolher barra lateral"
-          className="rounded p-1 transition-colors hover:opacity-90"
-          style={{ color: "var(--wc-fg-muted)" }}
+          title={`Collapse sidebar (${APP_SHORTCUTS.toggleSidebar})`}
+          aria-label="Collapse sidebar"
+          className="shrink-0 rounded border p-1 transition-colors hover:opacity-90"
+          style={{
+            backgroundColor: "var(--wc-bg-surface)",
+            borderColor: "var(--wc-border)",
+            color: "var(--wc-fg)",
+          }}
         >
           <PanelLeftClose className="h-4 w-4" />
         </button>
@@ -171,7 +175,7 @@ export function Sidebar({
               style={{ color: "var(--wc-fg-muted)" }}
             >
               <Server className="h-6 w-6 opacity-50" />
-              <p>Nenhum bookmark cadastrado.</p>
+              <p>No bookmarks yet.</p>
             </div>
           ))}
         {activeTab === "sftp" &&
@@ -181,7 +185,7 @@ export function Sidebar({
               style={{ color: "var(--wc-fg-muted)" }}
             >
               <FolderTree className="h-6 w-6 opacity-50" />
-              <p>Conecte a uma sessão SSH para navegar via SFTP.</p>
+              <p>Connect to an SSH session to browse via SFTP.</p>
             </div>
           ))}
         {activeTab === "macros" &&
@@ -191,7 +195,7 @@ export function Sidebar({
               style={{ color: "var(--wc-fg-muted)" }}
             >
               <Play className="h-6 w-6 opacity-50" />
-              <p>Nenhuma macro gravada.</p>
+              <p>No macros recorded.</p>
             </div>
           ))}
       </div>

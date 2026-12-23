@@ -183,6 +183,30 @@ impl SudoPromptQueue {
         Ok(())
     }
 
+    pub fn cancel_request(&self, request_id: &str, reason: &str) -> bool {
+        let removed = {
+            let Ok(mut guard) = self.pending.lock() else {
+                return false;
+            };
+            guard.remove(request_id)
+        };
+
+        let Some(entry) = removed else {
+            return false;
+        };
+
+        let sid = entry.request.session_id.clone();
+        let _ = entry.tx.send(SudoPromptDecision::Cancelled {
+            reason: reason.to_string(),
+        });
+        self.emit(SudoPromptEvent::Resolved(SudoPromptResolutionPayload {
+            request_id: request_id.to_string(),
+            session_id: sid,
+            outcome: "cancelled".to_string(),
+        }));
+        true
+    }
+
     pub fn cancel_for_session(&self, session_id: &str, reason: &str) -> usize {
         let to_cancel: Vec<PendingSudoPrompt> = {
             let Ok(mut guard) = self.pending.lock() else {

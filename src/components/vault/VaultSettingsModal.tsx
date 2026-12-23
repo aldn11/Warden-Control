@@ -17,10 +17,10 @@ const AUTO_LOCK_OPTIONS: ReadonlyArray<{
   label: string;
   value: number | null;
 }> = [
-  { label: "Desativado (padrão)", value: null },
-  { label: "5 minutos", value: 5 },
-  { label: "15 minutos", value: 15 },
-  { label: "30 minutos", value: 30 },
+  { label: "Disabled (default)", value: null },
+  { label: "5 minutes", value: 5 },
+  { label: "15 minutes", value: 15 },
+  { label: "30 minutes", value: 30 },
 ];
 
 export function VaultSettingsModal({
@@ -59,7 +59,7 @@ export function VaultSettingsModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Configurações do Cofre"
+      aria-label="Vault Settings"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
@@ -78,12 +78,12 @@ export function VaultSettingsModal({
         >
           <div className="flex items-center gap-2">
             <Shield className="h-4 w-4" style={{ color: "var(--wc-accent)" }} />
-            <h2 className="text-sm font-semibold">Cofre e Backup Portátil</h2>
+            <h2 className="text-sm font-semibold">Vault & Portable Backup</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fechar configurações do Cofre"
+            aria-label="Close Vault Settings"
             className="rounded p-1 hover:opacity-80"
             style={{ color: "var(--wc-fg-muted)" }}
           >
@@ -92,7 +92,7 @@ export function VaultSettingsModal({
         </div>
 
         <div className="space-y-1 text-xs">
-          <div style={{ color: "var(--wc-fg-muted)" }}>Arquivo do Cofre:</div>
+          <div style={{ color: "var(--wc-fg-muted)" }}>Vault File:</div>
           <div
             className="truncate rounded px-2 py-1 font-mono-terminal text-[11px]"
             style={{ backgroundColor: "var(--wc-bg)" }}
@@ -106,7 +106,7 @@ export function VaultSettingsModal({
             htmlFor="vault-auto-lock-select"
             className="block text-xs font-medium"
           >
-            Auto-bloqueio por inatividade
+            Inactivity auto-lock
           </label>
           <select
             id="vault-auto-lock-select"
@@ -115,9 +115,9 @@ export function VaultSettingsModal({
               const val = e.target.value === "" ? null : Number(e.target.value);
               void onSetAutoLock(val);
             }}
-            className="w-full rounded border px-2.5 py-1.5 text-xs outline-none"
+            className="wc-select w-full rounded border px-2.5 py-1.5 text-xs outline-none"
             style={{
-              backgroundColor: "var(--wc-bg)",
+              backgroundColor: "var(--wc-bg-surface)",
               borderColor: "var(--wc-border)",
               color: "var(--wc-fg)",
             }}
@@ -131,13 +131,13 @@ export function VaultSettingsModal({
         </div>
 
         <div className="space-y-2 border-t pt-3" style={{ borderColor: "var(--wc-border)" }}>
-          <div className="text-xs font-medium">Exportar Backup</div>
+          <div className="text-xs font-medium">Export Backup</div>
           <div className="flex gap-2">
             <input
               type="text"
               value={exportPath}
               onChange={(e) => setExportPath(e.target.value)}
-              placeholder="/caminho/para/warden-backup.db"
+              placeholder="/path/to/warden-backup.db"
               className="min-w-0 flex-1 rounded border px-2.5 py-1 text-xs outline-none"
               style={{
                 backgroundColor: "var(--wc-bg)",
@@ -150,7 +150,7 @@ export function VaultSettingsModal({
               onClick={async () => {
                 if (!exportPath.trim()) return;
                 const ok = await onExportBackup(exportPath.trim());
-                if (ok) setFeedback("Backup exportado com sucesso.");
+                if (ok) setFeedback("Backup exported successfully.");
               }}
               className="flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium"
               style={{
@@ -159,19 +159,19 @@ export function VaultSettingsModal({
               }}
             >
               <Download className="h-3.5 w-3.5" />
-              <span>Exportar</span>
+              <span>Export</span>
             </button>
           </div>
         </div>
 
         <div className="space-y-2">
-          <div className="text-xs font-medium">Restaurar Backup</div>
+          <div className="text-xs font-medium">Restore Backup</div>
           <div className="flex gap-2">
             <input
               type="text"
               value={importPath}
               onChange={(e) => setImportPath(e.target.value)}
-              placeholder="/caminho/para/warden-backup.db"
+              placeholder="/path/to/warden-backup.db"
               className="min-w-0 flex-1 rounded border px-2.5 py-1 text-xs outline-none"
               style={{
                 backgroundColor: "var(--wc-bg)",
@@ -185,7 +185,7 @@ export function VaultSettingsModal({
                 if (!importPath.trim()) return;
                 const ok = await onImportBackup(importPath.trim());
                 if (ok) {
-                  setFeedback("Backup restaurado. Desbloqueie com a Senha Mestra.");
+                  setFeedback("Backup restored. Unlock with your Master Password.");
                   onClose();
                 }
               }}
@@ -196,7 +196,7 @@ export function VaultSettingsModal({
               }}
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>Restaurar</span>
+              <span>Restore</span>
             </button>
           </div>
         </div>
@@ -227,7 +227,7 @@ export function VaultSettingsModal({
             }}
           >
             <Lock className="h-3.5 w-3.5" />
-            <span>Bloquear Cofre Agora</span>
+            <span>Lock Vault Now</span>
           </button>
         </div>
       </div>

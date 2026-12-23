@@ -77,31 +77,31 @@ impl LocalShellProvider {
         let child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| AppError::Connection(format!("Falha ao iniciar shell local: {e}")))?;
+            .map_err(|e| AppError::Connection(format!("Failed to start local shell: {e}")))?;
         drop(pair.slave);
 
         let mut reader = pair
             .master
             .try_clone_reader()
-            .map_err(|e| AppError::Connection(format!("Falha ao clonar leitor do PTY: {e}")))?;
+            .map_err(|e| AppError::Connection(format!("Failed to clone PTY reader: {e}")))?;
         let writer = pair
             .master
             .take_writer()
-            .map_err(|e| AppError::Connection(format!("Falha ao obter escritor do PTY: {e}")))?;
+            .map_err(|e| AppError::Connection(format!("Failed to acquire PTY writer: {e}")))?;
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
-                        on_disconnect("Shell local encerrado".to_string());
+                        on_disconnect("Local shell exited".to_string());
                         break;
                     }
                     Ok(n) => {
                         on_output(buf[..n].to_vec());
                     }
                     Err(err) => {
-                        on_disconnect(format!("Leitura do PTY encerrada: {err}"));
+                        on_disconnect(format!("PTY read closed: {err}"));
                         break;
                     }
                 }
@@ -125,7 +125,7 @@ impl SessionProvider for LocalShellProvider {
         let mut writer = self
             .writer
             .lock()
-            .map_err(|_| AppError::Internal("Lock de escrita do PTY corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("PTY writer lock poisoned".to_string()))?;
         writer.write_all(data)?;
         writer.flush()?;
         Ok(())
@@ -135,7 +135,7 @@ impl SessionProvider for LocalShellProvider {
         let master = self
             .master
             .lock()
-            .map_err(|_| AppError::Internal("Lock do PTY master corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("PTY master lock poisoned".to_string()))?;
         master
             .resize(PtySize {
                 rows: rows.max(4),
@@ -143,7 +143,7 @@ impl SessionProvider for LocalShellProvider {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| AppError::Connection(format!("Falha ao redimensionar PTY: {e}")))?;
+            .map_err(|e| AppError::Connection(format!("Failed to resize PTY: {e}")))?;
         Ok(())
     }
 
@@ -151,7 +151,7 @@ impl SessionProvider for LocalShellProvider {
         let mut child = self
             .child
             .lock()
-            .map_err(|_| AppError::Internal("Lock do processo filho corrompido".to_string()))?;
+            .map_err(|_| AppError::Internal("Child process lock poisoned".to_string()))?;
         let _ = child.kill();
         Ok(())
     }

@@ -1,8 +1,9 @@
-import { Save, X } from "lucide-react";
+import { Circle, Keyboard, Save, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useModalDialog } from "../../lib/useModalDialog";
 import {
   formatKeyboardEventShortcut,
+  formatRecordedShortcut,
   validateMacroShortcut,
   type MacroInput,
   type MacroRecord,
@@ -28,24 +29,74 @@ export function MacroModal({
   const [name, setName] = useState("");
   const [sequence, setSequence] = useState("");
   const [shortcut, setShortcut] = useState("");
+  const [isRecordingShortcut, setIsRecordingShortcut] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const shortcutInputRef = useRef<HTMLInputElement | null>(null);
 
   useModalDialog({
     open,
-    onEscape: onClose,
+    onEscape: () => {
+      if (isRecordingShortcut) {
+        setIsRecordingShortcut(false);
+      } else {
+        onClose();
+      }
+    },
     initialFocusRef: nameInputRef,
   });
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setIsRecordingShortcut(false);
+      return;
+    }
     setName(editingMacro?.name ?? "");
     setSequence(editingMacro?.sequence ?? initialSequence);
     setShortcut(editingMacro?.shortcut ?? "");
+    setIsRecordingShortcut(false);
     setError(null);
   }, [open, editingMacro, initialSequence]);
+
+  useEffect(() => {
+    if (!open || !isRecordingShortcut) return;
+
+    const handleRecordKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (event.key === "Escape") {
+        setIsRecordingShortcut(false);
+        return;
+      }
+
+      if (
+        (event.key === "Backspace" || event.key === "Delete") &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !event.metaKey
+      ) {
+        setShortcut("");
+        setIsRecordingShortcut(false);
+        return;
+      }
+
+      const combo = formatRecordedShortcut(event);
+      if (combo) {
+        setShortcut(combo);
+        setIsRecordingShortcut(false);
+      }
+    };
+
+    window.addEventListener("keydown", handleRecordKeyDown, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", handleRecordKeyDown, {
+        capture: true,
+      });
+  }, [open, isRecordingShortcut]);
 
   if (!open) return null;
 
@@ -173,31 +224,115 @@ export function MacroModal({
             >
               Keyboard Shortcut (optional)
             </label>
-            <input
-              id="macro-shortcut"
-              type="text"
-              value={shortcut}
-              onChange={(e) => setShortcut(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Backspace" || e.key === "Delete") {
-                  return;
+            <div className="flex items-center gap-1.5">
+              <input
+                id="macro-shortcut"
+                ref={shortcutInputRef}
+                type="text"
+                readOnly={isRecordingShortcut}
+                value={shortcut}
+                onChange={(e) => setShortcut(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isRecordingShortcut) {
+                    return;
+                  }
+                  if (e.key === "Backspace" || e.key === "Delete") {
+                    return;
+                  }
+                  const combo = formatKeyboardEventShortcut(e.nativeEvent);
+                  if (combo) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setShortcut(combo);
+                  }
+                }}
+                placeholder={
+                  isRecordingShortcut
+                    ? "Press keys now..."
+                    : "e.g. Ctrl+Shift+M or Alt+1"
                 }
-                const combo = formatKeyboardEventShortcut(e.nativeEvent);
-                if (combo) {
-                  e.preventDefault();
-                  setShortcut(combo);
+                className="min-w-0 flex-1 rounded border px-2.5 py-1.5 font-mono text-xs outline-none"
+                style={{
+                  backgroundColor: "var(--wc-bg)",
+                  borderColor: isRecordingShortcut
+                    ? "var(--wc-accent)"
+                    : shortcutCheck.error
+                      ? "var(--wc-error)"
+                      : "var(--wc-border)",
+                  color: "var(--wc-fg)",
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setIsRecordingShortcut((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      shortcutInputRef.current?.focus();
+                    }
+                    return next;
+                  });
+                }}
+                aria-label={
+                  isRecordingShortcut
+                    ? "Stop recording shortcut"
+                    : "Record shortcut"
                 }
-              }}
-              placeholder="e.g. Ctrl+Shift+M or Alt+1"
-              className="w-full rounded border px-2.5 py-1.5 font-mono text-xs outline-none"
-              style={{
-                backgroundColor: "var(--wc-bg)",
-                borderColor: shortcutCheck.error
-                  ? "var(--wc-error)"
-                  : "var(--wc-border)",
-                color: "var(--wc-fg)",
-              }}
-            />
+                aria-pressed={isRecordingShortcut}
+                title={
+                  isRecordingShortcut
+                    ? "Cancel shortcut recording (Esc)"
+                    : "Record shortcut by pressing keys"
+                }
+                className="flex shrink-0 items-center gap-1 rounded border px-2 py-1.5 text-xs font-medium"
+                style={{
+                  backgroundColor: isRecordingShortcut
+                    ? "var(--wc-error)"
+                    : "var(--wc-bg-surface)",
+                  borderColor: isRecordingShortcut
+                    ? "var(--wc-error)"
+                    : "var(--wc-border)",
+                  color: isRecordingShortcut
+                    ? "var(--wc-accent-fg)"
+                    : "var(--wc-fg)",
+                }}
+              >
+                {isRecordingShortcut ? (
+                  <Circle className="h-3 w-3 animate-pulse fill-current" />
+                ) : (
+                  <Keyboard className="h-3.5 w-3.5" />
+                )}
+                <span>{isRecordingShortcut ? "Press keys..." : "Record"}</span>
+              </button>
+              {shortcut && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShortcut("");
+                    setIsRecordingShortcut(false);
+                  }}
+                  aria-label="Clear shortcut"
+                  title="Clear shortcut"
+                  className="shrink-0 rounded border p-1.5 hover:opacity-80"
+                  style={{
+                    borderColor: "var(--wc-border)",
+                    color: "var(--wc-fg-muted)",
+                  }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {isRecordingShortcut && (
+              <p
+                role="status"
+                className="text-[11px]"
+                style={{ color: "var(--wc-accent)" }}
+              >
+                Press a key combination (Ctrl+Shift+Key or Alt+Key). Press Esc
+                to cancel or Backspace to clear.
+              </p>
+            )}
             {shortcutCheck.error && (
               <p
                 role="alert"

@@ -1,4 +1,6 @@
 import {
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   Download,
   File as FileIcon,
@@ -36,6 +38,10 @@ interface SftpPanelProps {
   onToggleFollowFolder: () => void;
   onNavigate: (path: string) => Promise<void>;
   onGoUp: () => void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onGoBack?: () => void;
+  onGoForward?: () => void;
   onRefresh: () => void;
   onUploadFiles: (files: FileList | File[]) => Promise<void>;
   onUploadLocalPaths?: (paths: string[]) => Promise<void>;
@@ -46,6 +52,7 @@ interface SftpPanelProps {
   onDeleteEntry: (entry: SftpEntry) => Promise<void>;
   onReadFile: (path: string) => Promise<string>;
   onSaveFile: (path: string, content: string) => Promise<void>;
+  onCancelTransfer?: (transferId: string) => void;
   onClearTransfers: () => void;
   onClearDownloadNotice: () => void;
 }
@@ -70,6 +77,10 @@ export function SftpPanel({
   onToggleFollowFolder,
   onNavigate,
   onGoUp,
+  canGoBack = false,
+  canGoForward = false,
+  onGoBack,
+  onGoForward,
   onRefresh,
   onUploadFiles,
   onUploadLocalPaths,
@@ -80,6 +91,7 @@ export function SftpPanel({
   onDeleteEntry,
   onReadFile,
   onSaveFile,
+  onCancelTransfer,
   onClearTransfers,
   onClearDownloadNotice,
 }: SftpPanelProps) {
@@ -223,10 +235,36 @@ export function SftpPanel({
     }
   };
 
+  const handleMouseDown = (event: React.MouseEvent) => {
+    if (event.button === 3) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (canGoBack) {
+        onGoBack?.();
+      }
+    } else if (event.button === 4) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (canGoForward) {
+        onGoForward?.();
+      }
+    }
+  };
+
+  const handleMouseSideButtonSuppress = (event: React.MouseEvent) => {
+    if (event.button === 3 || event.button === 4) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
   return (
     <div
       ref={dropZoneRef}
       className="flex h-full flex-col gap-2"
+      onMouseDown={handleMouseDown}
+      onMouseUp={handleMouseSideButtonSuppress}
+      onAuxClick={handleMouseSideButtonSuppress}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -234,7 +272,33 @@ export function SftpPanel({
     >
       {/* Toolbar */}
       <div className="flex items-center justify-between gap-1">
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
+          {onGoBack && (
+            <button
+              type="button"
+              onClick={onGoBack}
+              disabled={!canGoBack}
+              title="Back (Mouse Back button)"
+              aria-label="Back"
+              className="rounded p-1 hover:opacity-80 disabled:opacity-35"
+              style={{ color: "var(--wc-fg-muted)" }}
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {onGoForward && (
+            <button
+              type="button"
+              onClick={onGoForward}
+              disabled={!canGoForward}
+              title="Forward (Mouse Forward button)"
+              aria-label="Forward"
+              className="rounded p-1 hover:opacity-80 disabled:opacity-35"
+              style={{ color: "var(--wc-fg-muted)" }}
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onGoUp}
@@ -638,17 +702,31 @@ export function SftpPanel({
                   <span className="truncate font-mono">
                     {tr.direction === "upload" ? "↑" : "↓"} {tr.fileName}
                   </span>
-                  <span
-                    style={{
-                      color: tr.error
-                        ? "var(--wc-error)"
-                        : tr.done
-                          ? "var(--wc-success)"
-                          : "var(--wc-accent)",
-                    }}
-                  >
-                    {tr.error ? "Failed" : `${pct}%`}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <span
+                      style={{
+                        color: tr.error
+                          ? "var(--wc-error)"
+                          : tr.done
+                            ? "var(--wc-success)"
+                            : "var(--wc-accent)",
+                      }}
+                    >
+                      {tr.error ? "Failed" : `${pct}%`}
+                    </span>
+                    {!tr.done && onCancelTransfer && (
+                      <button
+                        type="button"
+                        onClick={() => onCancelTransfer(tr.transferId)}
+                        title={`Cancel ${tr.fileName}`}
+                        aria-label={`Cancel ${tr.fileName}`}
+                        className="rounded p-0.5 hover:opacity-80"
+                        style={{ color: "var(--wc-error)" }}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div
                   className="h-1 w-full overflow-hidden rounded"

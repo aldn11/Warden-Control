@@ -21,19 +21,19 @@ describe("WC-004 CredentialsModal", () => {
       />,
     );
 
-    await user.type(screen.getByLabelText("Apelido"), "Infra Key");
-    await user.type(screen.getByLabelText("Usuário"), "admin");
+    await user.type(screen.getByLabelText("Alias"), "Infra Key");
+    await user.type(screen.getByLabelText("Username"), "admin");
     await user.selectOptions(
-      screen.getByLabelText("Autenticação"),
+      screen.getByLabelText("Authentication"),
       "imported_key",
     );
     await user.type(
-      screen.getByLabelText(/Chave Privada PEM/i),
+      screen.getByLabelText(/PEM Private Key/i),
       "-----BEGIN OPENSSH PRIVATE KEY-----",
     );
     await user.type(screen.getByLabelText(/Passphrase/i), "pass123");
     await user.click(
-      screen.getByRole("button", { name: "Adicionar Credencial" }),
+      screen.getByRole("button", { name: "Add Credential" }),
     );
 
     expect(onCreate).toHaveBeenCalledWith({
@@ -74,10 +74,10 @@ describe("WC-004 CredentialsModal", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Editar Prod Key" }));
-    await user.click(screen.getByLabelText("Remover passphrase salva"));
+    await user.click(screen.getByRole("button", { name: "Edit Prod Key" }));
+    await user.click(screen.getByLabelText("Remove saved passphrase"));
     await user.click(
-      screen.getByRole("button", { name: "Salvar Alterações" }),
+      screen.getByRole("button", { name: "Save Changes" }),
     );
 
     expect(onUpdate).toHaveBeenCalledWith("cred-1", {
@@ -118,16 +118,16 @@ describe("WC-004 CredentialsModal", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Editar Root Pass" }));
+    await user.click(screen.getByRole("button", { name: "Edit Root Pass" }));
     await user.selectOptions(
-      screen.getByLabelText("Autenticação"),
+      screen.getByLabelText("Authentication"),
       "imported_key",
     );
     await user.click(
-      screen.getByRole("button", { name: "Salvar Alterações" }),
+      screen.getByRole("button", { name: "Save Changes" }),
     );
 
     expect(onUpdate).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert")).toHaveTextContent(/chave privada/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/PEM private key/i);
   });
 });

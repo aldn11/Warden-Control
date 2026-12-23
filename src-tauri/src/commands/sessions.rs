@@ -181,6 +181,26 @@ pub fn session_set_ai_policy(
         SessionPolicyPayload {
             session_id: updated.id.clone(),
             ai_policy: updated.ai_policy,
+            ai_allowed_root: updated.ai_allowed_root.clone(),
+        },
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn session_set_ai_scope(
+    app: AppHandle,
+    sessions: State<'_, SessionManagerState>,
+    session_id: String,
+    allowed_root: Option<String>,
+) -> AppResult<ActiveSessionInfo> {
+    let updated = sessions.0.set_ai_allowed_root(&session_id, allowed_root)?;
+    let _ = app.emit(
+        SESSION_POLICY_EVENT,
+        SessionPolicyPayload {
+            session_id: updated.id.clone(),
+            ai_policy: updated.ai_policy,
+            ai_allowed_root: updated.ai_allowed_root.clone(),
         },
     );
     Ok(updated)

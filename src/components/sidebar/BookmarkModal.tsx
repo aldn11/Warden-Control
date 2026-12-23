@@ -86,18 +86,18 @@ export function BookmarkModal({
     setError(null);
 
     if (!selectedMeta?.availableInV1) {
-      setError("Este protocolo estará disponível na V2+.");
+      setError("This protocol will be available in V2+.");
       return;
     }
     if (!name.trim()) {
-      setError("Informe um nome para o bookmark.");
+      setError("Enter a name for the bookmark.");
       return;
     }
 
     const numericPort = selectedMeta.requiresHost ? Number(port) : 0;
     if (selectedMeta.requiresHost) {
       if (!host.trim()) {
-        setError("Informe o host ou IP do servidor.");
+        setError("Enter the server host or IP address.");
         return;
       }
       if (
@@ -105,7 +105,7 @@ export function BookmarkModal({
         numericPort < 1 ||
         numericPort > 65535
       ) {
-        setError("A porta deve estar entre 1 e 65535.");
+        setError("Port must be between 1 and 65535.");
         return;
       }
     }
@@ -125,7 +125,7 @@ export function BookmarkModal({
       onClose();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Erro ao salvar bookmark.",
+        err instanceof Error ? err.message : "Failed to save bookmark.",
       );
     }
   };
@@ -134,7 +134,7 @@ export function BookmarkModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={editingBookmark ? "Editar Sessão" : "Nova Sessão"}
+      aria-label={editingBookmark ? "Edit Session" : "New Session"}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
@@ -155,13 +155,13 @@ export function BookmarkModal({
           <div className="flex items-center gap-2">
             <Server className="h-4 w-4" style={{ color: "var(--wc-accent)" }} />
             <h2 className="text-sm font-semibold">
-              {editingBookmark ? "Editar Bookmark de Sessão" : "Nova Sessão"}
+              {editingBookmark ? "Edit Session Bookmark" : "New Session"}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fechar modal de sessão"
+            aria-label="Close session modal"
             className="rounded p-1 hover:opacity-80"
             style={{ color: "var(--wc-fg-muted)" }}
           >
@@ -174,7 +174,7 @@ export function BookmarkModal({
             className="mb-1.5 block text-[11px] font-medium"
             style={{ color: "var(--wc-fg-muted)" }}
           >
-            Protocolo
+            Protocol
           </span>
           <div className="grid grid-cols-5 gap-1.5">
             {protocols.map((meta) => {
@@ -201,7 +201,7 @@ export function BookmarkModal({
                       className="text-[9px]"
                       style={{ color: "var(--wc-warning)" }}
                     >
-                      Em breve
+                      Coming soon
                     </span>
                   )}
                 </button>
@@ -218,7 +218,7 @@ export function BookmarkModal({
         <div className="grid grid-cols-2 gap-2.5">
           <div>
             <label htmlFor="bm-name" className="mb-1 block text-[11px]">
-              Nome do Bookmark
+              Bookmark Name
             </label>
             <input
               id="bm-name"
@@ -226,7 +226,7 @@ export function BookmarkModal({
               autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Ex: Prod API 01"
+              placeholder="e.g. Prod API 01"
               className="w-full rounded border px-2 py-1 text-xs outline-none"
               style={{
                 backgroundColor: "var(--wc-bg)",
@@ -237,14 +237,14 @@ export function BookmarkModal({
           </div>
           <div>
             <label htmlFor="bm-folder" className="mb-1 block text-[11px]">
-              Pasta (opcional)
+              Folder (optional)
             </label>
             <input
               id="bm-folder"
               type="text"
               value={folder}
               onChange={(e) => setFolder(e.target.value)}
-              placeholder="Ex: Produção"
+              placeholder="e.g. Production"
               className="w-full rounded border px-2 py-1 text-xs outline-none"
               style={{
                 backgroundColor: "var(--wc-bg)",
@@ -266,7 +266,7 @@ export function BookmarkModal({
                 type="text"
                 value={host}
                 onChange={(e) => setHost(e.target.value)}
-                placeholder="192.168.1.10 ou servidor.exemplo.com"
+                placeholder="192.168.1.10 or server.example.com"
                 className="w-full rounded border px-2 py-1 font-mono-terminal text-xs outline-none"
                 style={{
                   backgroundColor: "var(--wc-bg)",
@@ -277,7 +277,7 @@ export function BookmarkModal({
             </div>
             <div>
               <label htmlFor="bm-port" className="mb-1 block text-[11px]">
-                Porta
+                Port
               </label>
               <input
                 id="bm-port"
@@ -300,20 +300,20 @@ export function BookmarkModal({
         {selectedMeta?.requiresHost && (
           <div>
             <label htmlFor="bm-credential" className="mb-1 block text-[11px]">
-              Credencial (Lista de Usuários)
+              Credential (User Credentials)
             </label>
             <select
               id="bm-credential"
               value={credentialId}
               onChange={(e) => setCredentialId(e.target.value)}
-              className="w-full rounded border px-2 py-1 text-xs outline-none"
+              className="wc-select w-full rounded border px-2 py-1 text-xs outline-none"
               style={{
-                backgroundColor: "var(--wc-bg)",
+                backgroundColor: "var(--wc-bg-surface)",
                 borderColor: "var(--wc-border)",
                 color: "var(--wc-fg)",
               }}
             >
-              <option value="">Sem credencial vinculada</option>
+              <option value="">No linked credential</option>
               {credentials.map((cred) => (
                 <option key={cred.id} value={cred.id}>
                   {cred.label} ({cred.username})
@@ -346,7 +346,7 @@ export function BookmarkModal({
               color: "var(--wc-fg)",
             }}
           >
-            Cancelar
+            Cancel
           </button>
           <button
             type="submit"
@@ -357,7 +357,7 @@ export function BookmarkModal({
               color: "var(--wc-accent-fg)",
             }}
           >
-            {editingBookmark ? "Salvar Alterações" : "Criar Bookmark"}
+            {editingBookmark ? "Save Changes" : "Create Bookmark"}
           </button>
         </div>
       </form>

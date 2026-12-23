@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApprovalGateModal } from "./components/ai/ApprovalGateModal";
+import { AuditLogModal } from "./components/ai/AuditLogModal";
 import { SudoPromptModal } from "./components/ai/SudoPromptModal";
 import { useApprovals } from "./components/ai/useApprovals";
+import { useAuditLog } from "./components/ai/useAuditLog";
 import { useMcpStatus } from "./components/ai/useMcpStatus";
 import { useSudoPrompts } from "./components/ai/useSudoPrompts";
 import { BookmarkModal } from "./components/sidebar/BookmarkModal";
@@ -30,7 +32,29 @@ import { VaultUnlockModal } from "./components/vault/VaultUnlockModal";
 import { ThemeSelectorModal } from "./themes/ThemeSelectorModal";
 import { useTheme } from "./themes/useTheme";
 
+const UI_SCALE_STORAGE_KEY = "warden.uiScale";
+const MIN_UI_SCALE = 0.75;
+const MAX_UI_SCALE = 1.75;
+const UI_SCALE_STEP = 0.05;
+const BASE_FONT_SIZE = 13;
+
+function loadInitialUiScale(): number {
+  if (typeof window === "undefined") return 1;
+  try {
+    const raw = window.localStorage.getItem(UI_SCALE_STORAGE_KEY);
+    if (!raw) return 1;
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.min(MAX_UI_SCALE, Math.max(MIN_UI_SCALE, parsed));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 1;
+}
+
 export function App() {
+  const [uiScale, setUiScale] = useState<number>(loadInitialUiScale);
   const [activeSidebarTab, setActiveSidebarTab] =
     useState<SidebarTab>("sessions");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -42,6 +66,7 @@ export function App() {
   const [editingMacro, setEditingMacro] = useState<MacroRecord | null>(null);
   const [recordedSequenceDraft, setRecordedSequenceDraft] = useState("");
   const [highlightModalOpen, setHighlightModalOpen] = useState(false);
+  const [auditLogModalOpen, setAuditLogModalOpen] = useState(false);
   const [highlightByTab, setHighlightByTab] = useState<Record<string, boolean>>(
     {},
   );
@@ -64,6 +89,7 @@ export function App() {
   const mcpStatus = useMcpStatus(vault.status.unlocked);
   const approvals = useApprovals(vault.status.unlocked);
   const sudoPrompts = useSudoPrompts(vault.status.unlocked);
+  const auditLog = useAuditLog(vault.status.unlocked);
 
   const anyModalOpen =
     themeModalOpen ||
@@ -72,6 +98,7 @@ export function App() {
     bookmarkModalOpen ||
     macroModalOpen ||
     highlightModalOpen ||
+    auditLogModalOpen ||
     approvals.pendingApprovals.length > 0 ||
     sudoPrompts.pendingPrompts.length > 0 ||
     !vault.status.unlocked;
@@ -87,7 +114,41 @@ export function App() {
   );
 
   useEffect(() => {
+    if (typeof document !== "undefined") {
+      const scaledPx = Math.round(BASE_FONT_SIZE * uiScale * 10) / 10;
+      document.documentElement.style.fontSize = `${scaledPx}px`;
+    }
+    try {
+      window.localStorage.setItem(UI_SCALE_STORAGE_KEY, String(uiScale));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [uiScale]);
+
+  useEffect(() => {
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) {
+        return;
+      }
+      event.preventDefault();
+      const delta = event.deltaY < 0 ? UI_SCALE_STEP : -UI_SCALE_STEP;
+      setUiScale((prev) => {
+        const next = Math.round((prev + delta) * 100) / 100;
+        return Math.min(MAX_UI_SCALE, Math.max(MIN_UI_SCALE, next));
+      });
+    };
+
+    window.addEventListener("wheel", handleWheel, { passive: false });
+    return () => window.removeEventListener("wheel", handleWheel);
+  }, []);
+
+  useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      // Do not hijack shortcuts while a modal (e.g. Macro shortcut recorder) is open
+      if (anyModalOpen) {
+        return;
+      }
+
       // Intercept user-configured macro shortcuts in capture phase before xterm.js handles them
       const matchedMacro = resolveActiveMacro(event);
       if (matchedMacro && sessions.activeTabId) {
@@ -126,11 +187,39 @@ export function App() {
           event.preventDefault();
           setThemeModalOpen((prev) => !prev);
           break;
+        case "openAuditLog":
+          if (vault.status.unlocked) {
+            event.preventDefault();
+            setAuditLogModalOpen((prev) => !prev);
+          }
+          break;
         case "newLocalShell":
           if (vault.status.unlocked) {
             event.preventDefault();
             void sessions.openLocalShell();
           }
+          break;
+        case "nextSession":
+        case "prevSession":
+          if (sessions.tabs.length > 1) {
+            event.preventDefault();
+            event.stopPropagation();
+            const currentIndex = sessions.tabs.findIndex(
+              (t) => t.id === sessions.activeTabId,
+            );
+            const step = action === "nextSession" ? 1 : -1;
+            const nextIndex =
+              (currentIndex + step + sessions.tabs.length) %
+              sessions.tabs.length;
+            const nextTab = sessions.tabs[nextIndex];
+            if (nextTab) {
+              sessions.selectTab(nextTab.id);
+            }
+          }
+          break;
+        case "zoomReset":
+          event.preventDefault();
+          setUiScale(1);
           break;
       }
     };
@@ -138,7 +227,7 @@ export function App() {
     window.addEventListener("keydown", handleKeyDown, { capture: true });
     return () =>
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
-  }, [vault.status.unlocked, sessions, macrosStore, resolveActiveMacro]);
+  }, [anyModalOpen, vault.status.unlocked, sessions, macrosStore, resolveActiveMacro]);
 
   const handleSaveMacro = async (
     input: MacroInput,
@@ -229,6 +318,10 @@ export function App() {
               onToggleFollowFolder={sftp.toggleFollowFolder}
               onNavigate={sftp.navigate}
               onGoUp={sftp.goUp}
+              canGoBack={sftp.canGoBack}
+              canGoForward={sftp.canGoForward}
+              onGoBack={sftp.goBack}
+              onGoForward={sftp.goForward}
               onRefresh={sftp.refresh}
               onUploadFiles={sftp.uploadFiles}
               onUploadLocalPaths={sftp.uploadLocalPaths}
@@ -239,6 +332,7 @@ export function App() {
               onDeleteEntry={sftp.deleteEntry}
               onReadFile={sftp.readFile}
               onSaveFile={sftp.saveFile}
+              onCancelTransfer={sftp.cancelTransfer}
               onClearTransfers={sftp.clearTransfers}
               onClearDownloadNotice={sftp.clearDownloadNotice}
             />
@@ -282,6 +376,7 @@ export function App() {
             tabs={sessions.tabs}
             activeTabId={sessions.activeTabId}
             activeTheme={activeTheme}
+            terminalFontSize={Math.round(BASE_FONT_SIZE * uiScale)}
             connectionError={sessions.connectionError}
             highlightByTab={highlightByTab}
             highlightRules={highlightStore.rules}
@@ -308,6 +403,17 @@ export function App() {
             onChangeAiPolicy={(sessionId, policy) => {
               void sessions.setAiPolicy(sessionId, policy);
             }}
+            onChangeAiScope={(sessionId, allowedRoot) => {
+              void sessions.setAiScope(sessionId, allowedRoot);
+            }}
+            activeSftpPath={sftp.available ? sftp.currentPath : null}
+            onRunWardenContext={(sessionId) => {
+              void sessions.sendInput(sessionId, "warden-ai context\r");
+            }}
+            onOpenAuditLog={() => {
+              void auditLog.refresh();
+              setAuditLogModalOpen(true);
+            }}
             mcpStatus={mcpStatus}
             onNewLocalShell={() => {
               void sessions.openLocalShell();
@@ -323,6 +429,7 @@ export function App() {
             : undefined
         }
         telemetry={telemetry}
+        activeAiPolicy={activeSession?.protocol === "ssh" ? activeSession.aiPolicy : undefined}
         activeThemeName={activeTheme.name}
         vaultUnlocked={vault.status.unlocked}
         onOpenThemeSelector={() => setThemeModalOpen(true)}
@@ -389,6 +496,16 @@ export function App() {
         requests={sudoPrompts.pendingPrompts}
         onSubmit={sudoPrompts.submitPassword}
         onCancel={sudoPrompts.cancelPrompt}
+      />
+      <AuditLogModal
+        open={auditLogModalOpen}
+        entries={auditLog.entries}
+        loading={auditLog.loading}
+        error={auditLog.error}
+        activeSessionId={activeSession?.id ?? null}
+        onRefresh={(filter) => auditLog.refresh(filter)}
+        onClear={(scope) => auditLog.clearLogs(scope)}
+        onClose={() => setAuditLogModalOpen(false)}
       />
     </div>
   );

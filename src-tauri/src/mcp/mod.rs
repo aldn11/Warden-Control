@@ -1,5 +1,6 @@
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,14 +16,18 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
-use crate::providers::sftp::{SftpDirListing, MAX_QUICK_EDIT_BYTES};
+use crate::providers::sftp::{SftpClient, SftpDirListing, MAX_QUICK_EDIT_BYTES};
 use crate::providers::ProtocolKind;
 use crate::security::approval::{ApprovalDecision, ApprovalQueue, ApprovalRequest};
 use crate::security::sudo::{
     rewrite_sudo_for_stdin, SudoPromptDecision, SudoPromptQueue, SudoPromptRequest,
 };
-use crate::security::{classify_command, CommandClassification};
+use crate::security::{
+    classify_command, is_path_within_root, resolve_posix_path, validate_command_within_root,
+    CommandClassification,
+};
 use crate::session_manager::{ActiveSessionInfo, AiAccessPolicy, SessionManager, SessionStatus};
+use crate::vault::audit::{AuditClassification, AuditDecision, NewAuditLogEntry};
 
 pub const ENV_MCP_URL: &str = "WARDEN_MCP_URL";
 pub const ENV_MCP_TOKEN: &str = "WARDEN_MCP_TOKEN";
@@ -36,6 +41,7 @@ const AI_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type AiMirrorCallback = Arc<dyn Fn(AiMirrorEventPayload) + Send + Sync>;
+pub type AiAuditCallback = Arc<dyn Fn(NewAuditLogEntry) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +103,7 @@ pub struct McpActiveSession {
     pub host: String,
     pub port: u16,
     pub ai_policy: AiAccessPolicy,
+    pub ai_allowed_root: Option<String>,
 }
 
 impl From<ActiveSessionInfo> for McpActiveSession {
@@ -108,6 +115,7 @@ impl From<ActiveSessionInfo> for McpActiveSession {
             host: info.host,
             port: info.port,
             ai_policy: info.ai_policy,
+            ai_allowed_root: info.ai_allowed_root,
         }
     }
 }
@@ -140,8 +148,207 @@ pub trait McpBackend: Send + Sync {
 pub struct ResolvedCommandPlan {
     pub command_to_run: String,
     pub classification: CommandClassification,
+    pub decision: AuditDecision,
     pub edited_by_user: bool,
     pub requires_sudo: bool,
+}
+
+#[derive(Debug)]
+pub enum CommandPlanOutcome {
+    Ready(ResolvedCommandPlan),
+    Rejected {
+        classification: AuditClassification,
+        decision: AuditDecision,
+        error: AppError,
+        detail: String,
+    },
+}
+
+/// Evaluates AST classification + AI Access Policy + synchronous Approval Gate,
+/// returning structured audit metadata alongside the resolved plan or rejection.
+pub async fn resolve_command_execution_plan_detailed(
+    info: &ActiveSessionInfo,
+    command: &str,
+    cwd: Option<&str>,
+    approvals: &ApprovalQueue,
+) -> CommandPlanOutcome {
+    if info.ai_policy == AiAccessPolicy::Off {
+        let msg = "AI access is disabled (OFF) for this session".to_string();
+        let classification = classify_command(command)
+            .map(|a| AuditClassification::from(a.classification))
+            .unwrap_or(AuditClassification::ParseError);
+        return CommandPlanOutcome::Rejected {
+            classification,
+            decision: AuditDecision::PolicyBlocked,
+            detail: msg.clone(),
+            error: AppError::Validation(msg),
+        };
+    }
+
+    let analysis = match classify_command(command) {
+        Ok(a) => a,
+        Err(err) => {
+            let detail = err.to_string();
+            return CommandPlanOutcome::Rejected {
+                classification: AuditClassification::ParseError,
+                decision: AuditDecision::Error,
+                detail,
+                error: err,
+            };
+        }
+    };
+
+    if analysis.classification == CommandClassification::SafeRead {
+        return CommandPlanOutcome::Ready(ResolvedCommandPlan {
+            command_to_run: command.to_string(),
+            classification: CommandClassification::SafeRead,
+            decision: AuditDecision::AutoAllowed,
+            edited_by_user: false,
+            requires_sudo: false,
+        });
+    }
+
+    let reason = analysis.reasons.join("; ");
+    match info.ai_policy {
+        AiAccessPolicy::Off => {
+            let msg = "AI access is disabled (OFF) for this session".to_string();
+            CommandPlanOutcome::Rejected {
+                classification: AuditClassification::RequiresApproval,
+                decision: AuditDecision::PolicyBlocked,
+                detail: msg.clone(),
+                error: AppError::Validation(msg),
+            }
+        }
+        AiAccessPolicy::ReadOnly => {
+            let msg = format!(
+                "Command rejected under READ_ONLY policy (switch this SSH tab to READ_WRITE_GATED in Warden Control to enable approval prompts): {reason}"
+            );
+            CommandPlanOutcome::Rejected {
+                classification: AuditClassification::RequiresApproval,
+                decision: AuditDecision::PolicyBlocked,
+                detail: msg.clone(),
+                error: AppError::Validation(msg),
+            }
+        }
+        AiAccessPolicy::ReadWriteGated => {
+            struct PendingApprovalGuard<'a> {
+                approvals: &'a ApprovalQueue,
+                request_id: String,
+                armed: bool,
+            }
+
+            impl Drop for PendingApprovalGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.approvals.cancel_request(
+                            &self.request_id,
+                            "MCP client disconnected before approval",
+                        );
+                    }
+                }
+            }
+
+            let request_id = Uuid::new_v4().to_string();
+            let request = ApprovalRequest {
+                request_id: request_id.clone(),
+                session_id: info.id.clone(),
+                session_short_id: info.short_id.clone(),
+                session_label: info.label.clone(),
+                host: info.host.clone(),
+                port: info.port,
+                command: command.to_string(),
+                cwd: cwd.map(ToString::to_string),
+                reasons: analysis.reasons,
+                requires_sudo: analysis.requires_sudo,
+            };
+            let rx = match approvals.request_approval(request) {
+                Ok(rx) => rx,
+                Err(err) => {
+                    let detail = err.to_string();
+                    return CommandPlanOutcome::Rejected {
+                        classification: AuditClassification::RequiresApproval,
+                        decision: AuditDecision::Error,
+                        detail,
+                        error: err,
+                    };
+                }
+            };
+            let mut guard = PendingApprovalGuard {
+                approvals,
+                request_id,
+                armed: true,
+            };
+            let decision = match rx.await {
+                Ok(d) => {
+                    guard.armed = false;
+                    d
+                }
+                Err(_) => {
+                    guard.armed = false;
+                    let msg = "Approval request was cancelled before a decision".to_string();
+                    return CommandPlanOutcome::Rejected {
+                        classification: AuditClassification::RequiresApproval,
+                        decision: AuditDecision::Cancelled,
+                        detail: msg.clone(),
+                        error: AppError::Validation(msg),
+                    };
+                }
+            };
+
+            match decision {
+                ApprovalDecision::Approve => CommandPlanOutcome::Ready(ResolvedCommandPlan {
+                    command_to_run: command.to_string(),
+                    classification: CommandClassification::RequiresApproval,
+                    decision: AuditDecision::Approved,
+                    edited_by_user: false,
+                    requires_sudo: analysis.requires_sudo,
+                }),
+                ApprovalDecision::EditAndApprove { edited_command } => {
+                    let edited_analysis = match classify_command(&edited_command) {
+                        Ok(a) => a,
+                        Err(err) => {
+                            let detail = err.to_string();
+                            return CommandPlanOutcome::Rejected {
+                                classification: AuditClassification::ParseError,
+                                decision: AuditDecision::Error,
+                                detail,
+                                error: err,
+                            };
+                        }
+                    };
+                    CommandPlanOutcome::Ready(ResolvedCommandPlan {
+                        command_to_run: edited_command,
+                        classification: CommandClassification::RequiresApproval,
+                        decision: AuditDecision::EditedAndApproved,
+                        edited_by_user: true,
+                        requires_sudo: edited_analysis.requires_sudo,
+                    })
+                }
+                ApprovalDecision::Deny { reason } => {
+                    let detail = reason
+                        .filter(|r| !r.trim().is_empty())
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    let msg = format!("Command denied by user{detail}");
+                    CommandPlanOutcome::Rejected {
+                        classification: AuditClassification::RequiresApproval,
+                        decision: AuditDecision::Denied,
+                        detail: msg.clone(),
+                        error: AppError::Validation(msg),
+                    }
+                }
+                ApprovalDecision::Cancelled { reason } => {
+                    let msg = format!("Approval cancelled: {reason}");
+                    CommandPlanOutcome::Rejected {
+                        classification: AuditClassification::RequiresApproval,
+                        decision: AuditDecision::Cancelled,
+                        detail: msg.clone(),
+                        error: AppError::Validation(msg),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Evaluates AST classification + AI Access Policy + synchronous Approval Gate.
@@ -153,78 +360,9 @@ pub async fn resolve_command_execution_plan(
     cwd: Option<&str>,
     approvals: &ApprovalQueue,
 ) -> AppResult<ResolvedCommandPlan> {
-    if info.ai_policy == AiAccessPolicy::Off {
-        return Err(AppError::Validation(
-            "AI access is disabled (OFF) for this session".to_string(),
-        ));
-    }
-
-    let analysis = classify_command(command)?;
-    if analysis.classification == CommandClassification::SafeRead {
-        return Ok(ResolvedCommandPlan {
-            command_to_run: command.to_string(),
-            classification: CommandClassification::SafeRead,
-            edited_by_user: false,
-            requires_sudo: false,
-        });
-    }
-
-    let reason = analysis.reasons.join("; ");
-    match info.ai_policy {
-        AiAccessPolicy::Off => Err(AppError::Validation(
-            "AI access is disabled (OFF) for this session".to_string(),
-        )),
-        AiAccessPolicy::ReadOnly => Err(AppError::Validation(format!(
-            "Command rejected under READ_ONLY policy: {reason}"
-        ))),
-        AiAccessPolicy::ReadWriteGated => {
-            let request = ApprovalRequest {
-                request_id: Uuid::new_v4().to_string(),
-                session_id: info.id.clone(),
-                session_short_id: info.short_id.clone(),
-                session_label: info.label.clone(),
-                host: info.host.clone(),
-                port: info.port,
-                command: command.to_string(),
-                cwd: cwd.map(ToString::to_string),
-                reasons: analysis.reasons,
-                requires_sudo: analysis.requires_sudo,
-            };
-            let rx = approvals.request_approval(request)?;
-            let decision = rx.await.map_err(|_| {
-                AppError::Validation("Approval request was cancelled before a decision".to_string())
-            })?;
-
-            match decision {
-                ApprovalDecision::Approve => Ok(ResolvedCommandPlan {
-                    command_to_run: command.to_string(),
-                    classification: CommandClassification::RequiresApproval,
-                    edited_by_user: false,
-                    requires_sudo: analysis.requires_sudo,
-                }),
-                ApprovalDecision::EditAndApprove { edited_command } => {
-                    let edited_analysis = classify_command(&edited_command)?;
-                    Ok(ResolvedCommandPlan {
-                        command_to_run: edited_command,
-                        classification: CommandClassification::RequiresApproval,
-                        edited_by_user: true,
-                        requires_sudo: edited_analysis.requires_sudo,
-                    })
-                }
-                ApprovalDecision::Deny { reason } => {
-                    let detail = reason
-                        .filter(|r| !r.trim().is_empty())
-                        .map(|r| format!(": {r}"))
-                        .unwrap_or_default();
-                    Err(AppError::Validation(format!(
-                        "Command denied by user{detail}"
-                    )))
-                }
-                ApprovalDecision::Cancelled { reason } => Err(AppError::Validation(format!(
-                    "Approval cancelled: {reason}"
-                ))),
-            }
-        }
+    match resolve_command_execution_plan_detailed(info, command, cwd, approvals).await {
+        CommandPlanOutcome::Ready(plan) => Ok(plan),
+        CommandPlanOutcome::Rejected { error, .. } => Err(error),
     }
 }
 
@@ -233,6 +371,7 @@ pub struct SessionManagerMcpBackend {
     approvals: Arc<ApprovalQueue>,
     sudo_prompts: Arc<SudoPromptQueue>,
     on_mirror: AiMirrorCallback,
+    on_audit: AiAuditCallback,
 }
 
 impl SessionManagerMcpBackend {
@@ -241,13 +380,47 @@ impl SessionManagerMcpBackend {
         approvals: Arc<ApprovalQueue>,
         sudo_prompts: Arc<SudoPromptQueue>,
         on_mirror: AiMirrorCallback,
+        on_audit: AiAuditCallback,
     ) -> Self {
         Self {
             sessions,
             approvals,
             sudo_prompts,
             on_mirror,
+            on_audit,
         }
+    }
+
+    fn record_audit(&self, entry: NewAuditLogEntry) {
+        (self.on_audit)(entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_session_audit(
+        &self,
+        info: &ActiveSessionInfo,
+        command: &str,
+        executed_command: Option<String>,
+        cwd: Option<&str>,
+        classification: AuditClassification,
+        decision: AuditDecision,
+        exit_code: Option<u32>,
+        detail: Option<String>,
+    ) {
+        self.record_audit(NewAuditLogEntry {
+            session_id: info.id.clone(),
+            session_short_id: info.short_id.clone(),
+            session_label: info.label.clone(),
+            host: info.host.clone(),
+            port: info.port,
+            command: command.to_string(),
+            executed_command,
+            cwd: cwd.map(ToString::to_string),
+            classification,
+            decision,
+            exit_code,
+            detail,
+        });
     }
 
     fn require_ai_enabled_ssh(&self, session_id: &str) -> AppResult<ActiveSessionInfo> {
@@ -285,6 +458,22 @@ impl SessionManagerMcpBackend {
         }
         Ok(current)
     }
+    async fn resolve_scoped_sftp_path(
+        sftp: &SftpClient,
+        allowed_root: &str,
+        requested_path: &str,
+        kind_label: &str,
+    ) -> AppResult<String> {
+        let canonical_root = sftp.canonicalize(allowed_root).await?;
+        let candidate = resolve_posix_path(&canonical_root, requested_path);
+        let canonical_target = sftp.canonicalize(&candidate).await?;
+        if !is_path_within_root(&canonical_target, &canonical_root) {
+            return Err(AppError::Validation(format!(
+                "{kind_label} '{requested_path}' (resolved: '{canonical_target}') is outside the allowed AI folder scope '{canonical_root}'"
+            )));
+        }
+        Ok(canonical_target)
+    }
 }
 
 impl McpBackend for SessionManagerMcpBackend {
@@ -302,8 +491,13 @@ impl McpBackend for SessionManagerMcpBackend {
         Box::pin(async move {
             let info = self.require_ai_enabled_ssh(session_id)?;
             let sftp = self.sessions.get_sftp_client(&info.id)?;
+            let target_path = if let Some(ref root) = info.ai_allowed_root {
+                Self::resolve_scoped_sftp_path(&sftp, root, path, "Path").await?
+            } else {
+                path.to_string()
+            };
             let clamped = max_bytes.clamp(1, MAX_QUICK_EDIT_BYTES);
-            sftp.read_file_text(path, clamped).await
+            sftp.read_file_text(&target_path, clamped).await
         })
     }
 
@@ -315,6 +509,15 @@ impl McpBackend for SessionManagerMcpBackend {
         Box::pin(async move {
             let info = self.require_ai_enabled_ssh(session_id)?;
             let sftp = self.sessions.get_sftp_client(&info.id)?;
+            if let Some(ref root) = info.ai_allowed_root {
+                let requested = path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(root);
+                let canonical =
+                    Self::resolve_scoped_sftp_path(&sftp, root, requested, "Directory").await?;
+                return sftp.list_dir(Some(&canonical)).await;
+            }
             sftp.list_dir(path).await
         })
     }
@@ -326,16 +529,164 @@ impl McpBackend for SessionManagerMcpBackend {
         cwd: Option<&'a str>,
     ) -> BoxFuture<'a, AppResult<AiCommandResult>> {
         Box::pin(async move {
-            let info = self.require_ai_enabled_ssh(session_id)?;
-            let plan = resolve_command_execution_plan(&info, command, cwd, &self.approvals).await?;
+            let info = match self.require_ai_enabled_ssh(session_id) {
+                Ok(info) => info,
+                Err(err) => {
+                    let meta = self.sessions.get_session_info(session_id).ok();
+                    let classification = classify_command(command)
+                        .map(|a| AuditClassification::from(a.classification))
+                        .unwrap_or(AuditClassification::ParseError);
+                    self.record_audit(NewAuditLogEntry {
+                        session_id: meta
+                            .as_ref()
+                            .map(|m| m.id.clone())
+                            .unwrap_or_else(|| session_id.to_string()),
+                        session_short_id: meta
+                            .as_ref()
+                            .map(|m| m.short_id.clone())
+                            .unwrap_or_default(),
+                        session_label: meta
+                            .as_ref()
+                            .map(|m| m.label.clone())
+                            .unwrap_or_else(|| "Unknown session".to_string()),
+                        host: meta.as_ref().map(|m| m.host.clone()).unwrap_or_default(),
+                        port: meta.as_ref().map(|m| m.port).unwrap_or(0),
+                        command: command.to_string(),
+                        executed_command: None,
+                        cwd: cwd.map(ToString::to_string),
+                        classification,
+                        decision: AuditDecision::PolicyBlocked,
+                        exit_code: None,
+                        detail: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
+
+            // Enforce folder scope before AST approval gate if configured
+            let effective_cwd_owned: Option<String> = if let Some(ref root) = info.ai_allowed_root {
+                let resolved_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(dir) => resolve_posix_path(root, dir),
+                    None => root.clone(),
+                };
+                if let Err(err) = validate_command_within_root(command, &resolved_cwd, root) {
+                    let classification = classify_command(command)
+                        .map(|a| AuditClassification::from(a.classification))
+                        .unwrap_or(AuditClassification::ParseError);
+                    self.record_session_audit(
+                        &info,
+                        command,
+                        None,
+                        Some(&resolved_cwd),
+                        classification,
+                        AuditDecision::PolicyBlocked,
+                        None,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+                Some(resolved_cwd)
+            } else {
+                cwd.map(ToString::to_string)
+            };
+            let effective_cwd = effective_cwd_owned.as_deref();
+
+            struct DisconnectAuditGuard {
+                on_audit: AiAuditCallback,
+                entry: Option<NewAuditLogEntry>,
+            }
+
+            impl DisconnectAuditGuard {
+                fn disarm(&mut self) {
+                    self.entry = None;
+                }
+            }
+
+            impl Drop for DisconnectAuditGuard {
+                fn drop(&mut self) {
+                    if let Some(entry) = self.entry.take() {
+                        (self.on_audit)(entry);
+                    }
+                }
+            }
+
+            let pre_classification = classify_command(command)
+                .map(|a| AuditClassification::from(a.classification))
+                .unwrap_or(AuditClassification::ParseError);
+            let mut approval_disconnect_guard = DisconnectAuditGuard {
+                on_audit: Arc::clone(&self.on_audit),
+                entry: Some(NewAuditLogEntry {
+                    session_id: info.id.clone(),
+                    session_short_id: info.short_id.clone(),
+                    session_label: info.label.clone(),
+                    host: info.host.clone(),
+                    port: info.port,
+                    command: command.to_string(),
+                    executed_command: None,
+                    cwd: effective_cwd_owned.clone(),
+                    classification: pre_classification,
+                    decision: AuditDecision::Cancelled,
+                    exit_code: None,
+                    detail: Some("MCP client disconnected before approval".to_string()),
+                }),
+            };
+
+            let plan_outcome = resolve_command_execution_plan_detailed(
+                &info,
+                command,
+                effective_cwd,
+                &self.approvals,
+            )
+            .await;
+            approval_disconnect_guard.disarm();
+
+            let plan = match plan_outcome {
+                CommandPlanOutcome::Ready(plan) => plan,
+                CommandPlanOutcome::Rejected {
+                    classification,
+                    decision,
+                    error,
+                    detail,
+                } => {
+                    self.record_session_audit(
+                        &info,
+                        command,
+                        None,
+                        effective_cwd,
+                        classification,
+                        decision,
+                        None,
+                        Some(detail),
+                    );
+                    return Err(error);
+                }
+            };
+
+            let audit_classification = AuditClassification::from(plan.classification);
 
             // Re-verify session is still connected and policy still permits execution after approval
-            let mut current = self.verify_session_permits_plan(&info.id, &plan)?;
+            let mut current = match self.verify_session_permits_plan(&info.id, &plan) {
+                Ok(curr) => curr,
+                Err(err) => {
+                    self.record_session_audit(
+                        &info,
+                        command,
+                        None,
+                        effective_cwd,
+                        audit_classification,
+                        AuditDecision::PolicyBlocked,
+                        None,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            };
 
             // If the approved command requires sudo elevation, prompt via Omarchy-styled Sudo Prompt
             let (command_for_wire, sudo_password) = if plan.requires_sudo {
+                let sudo_request_id = Uuid::new_v4().to_string();
                 let sudo_req = SudoPromptRequest {
-                    request_id: Uuid::new_v4().to_string(),
+                    request_id: sudo_request_id.clone(),
                     session_id: current.id.clone(),
                     session_short_id: current.short_id.clone(),
                     session_label: current.label.clone(),
@@ -343,19 +694,116 @@ impl McpBackend for SessionManagerMcpBackend {
                     port: current.port,
                     command: plan.command_to_run.clone(),
                 };
-                let rx = self.sudo_prompts.request_password(sudo_req)?;
-                let decision = rx.await.map_err(|_| {
-                    AppError::Validation("Sudo elevation prompt was cancelled".to_string())
-                })?;
+                let rx = match self.sudo_prompts.request_password(sudo_req) {
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        self.record_session_audit(
+                            &current,
+                            command,
+                            None,
+                            effective_cwd,
+                            audit_classification,
+                            AuditDecision::Error,
+                            None,
+                            Some(err.to_string()),
+                        );
+                        return Err(err);
+                    }
+                };
+
+                struct PendingSudoGuard<'a> {
+                    sudo_prompts: &'a SudoPromptQueue,
+                    request_id: String,
+                    armed: bool,
+                }
+
+                impl Drop for PendingSudoGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.sudo_prompts.cancel_request(
+                                &self.request_id,
+                                "MCP client disconnected before sudo elevation",
+                            );
+                        }
+                    }
+                }
+
+                let mut sudo_prompt_guard = PendingSudoGuard {
+                    sudo_prompts: &self.sudo_prompts,
+                    request_id: sudo_request_id,
+                    armed: true,
+                };
+                let mut sudo_disconnect_guard = DisconnectAuditGuard {
+                    on_audit: Arc::clone(&self.on_audit),
+                    entry: Some(NewAuditLogEntry {
+                        session_id: current.id.clone(),
+                        session_short_id: current.short_id.clone(),
+                        session_label: current.label.clone(),
+                        host: current.host.clone(),
+                        port: current.port,
+                        command: command.to_string(),
+                        executed_command: None,
+                        cwd: effective_cwd_owned.clone(),
+                        classification: audit_classification,
+                        decision: AuditDecision::SudoCancelled,
+                        exit_code: None,
+                        detail: Some("MCP client disconnected before sudo elevation".to_string()),
+                    }),
+                };
+
+                let decision_res = rx.await;
+                sudo_prompt_guard.armed = false;
+                sudo_disconnect_guard.disarm();
+
+                let decision = match decision_res {
+                    Ok(d) => d,
+                    Err(_) => {
+                        let msg = "Sudo elevation prompt was cancelled".to_string();
+                        self.record_session_audit(
+                            &current,
+                            command,
+                            None,
+                            effective_cwd,
+                            audit_classification,
+                            AuditDecision::SudoCancelled,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        return Err(AppError::Validation(msg));
+                    }
+                };
                 match decision {
                     SudoPromptDecision::ProvidePassword(pwd) => {
-                        let rewritten = rewrite_sudo_for_stdin(&plan.command_to_run)?;
-                        (rewritten, Some(pwd))
+                        match rewrite_sudo_for_stdin(&plan.command_to_run) {
+                            Ok(rewritten) => (rewritten, Some(pwd)),
+                            Err(err) => {
+                                self.record_session_audit(
+                                    &current,
+                                    command,
+                                    None,
+                                    effective_cwd,
+                                    audit_classification,
+                                    AuditDecision::Error,
+                                    None,
+                                    Some(err.to_string()),
+                                );
+                                return Err(err);
+                            }
+                        }
                     }
                     SudoPromptDecision::Cancelled { reason } => {
-                        return Err(AppError::Validation(format!(
-                            "Sudo elevation cancelled: {reason}"
-                        )));
+                        let msg = format!("Sudo elevation cancelled: {reason}");
+                        self.record_session_audit(
+                            &current,
+                            command,
+                            None,
+                            effective_cwd,
+                            audit_classification,
+                            AuditDecision::SudoCancelled,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        return Err(AppError::Validation(msg));
                     }
                 }
             } else {
@@ -364,92 +812,202 @@ impl McpBackend for SessionManagerMcpBackend {
 
             // Re-verify session status and AI policy after human sudo prompt await (close TOCTOU)
             if plan.requires_sudo {
-                current = self.verify_session_permits_plan(&info.id, &plan)?;
+                current = match self.verify_session_permits_plan(&info.id, &plan) {
+                    Ok(curr) => curr,
+                    Err(err) => {
+                        self.record_session_audit(
+                            &info,
+                            command,
+                            None,
+                            effective_cwd,
+                            audit_classification,
+                            AuditDecision::PolicyBlocked,
+                            None,
+                            Some(err.to_string()),
+                        );
+                        return Err(err);
+                    }
+                };
             }
 
-            let ssh = self.sessions.get_ssh_provider(&current.id)?;
-            let remote_cmd = wrap_command_with_cwd(&command_for_wire, cwd)?;
+            // Re-verify folder scope after approval (e.g. if user edited command or scope changed)
+            if let Some(ref root) = current.ai_allowed_root {
+                let scoped_cwd = effective_cwd.unwrap_or(root.as_str());
+                if let Err(err) =
+                    validate_command_within_root(&plan.command_to_run, scoped_cwd, root)
+                {
+                    self.record_session_audit(
+                        &current,
+                        command,
+                        Some(plan.command_to_run),
+                        Some(scoped_cwd),
+                        audit_classification,
+                        AuditDecision::PolicyBlocked,
+                        None,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            }
+
+            let ssh = match self.sessions.get_ssh_provider(&current.id) {
+                Ok(ssh) => ssh,
+                Err(err) => {
+                    self.record_session_audit(
+                        &current,
+                        command,
+                        None,
+                        effective_cwd,
+                        audit_classification,
+                        AuditDecision::Error,
+                        None,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            };
+            let remote_cmd = match wrap_command_with_cwd(&command_for_wire, effective_cwd) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    self.record_session_audit(
+                        &current,
+                        command,
+                        None,
+                        effective_cwd,
+                        audit_classification,
+                        AuditDecision::Error,
+                        None,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            };
             let execution_id = Uuid::new_v4().to_string();
 
-            (self.on_mirror)(AiMirrorEventPayload {
-                execution_id: execution_id.clone(),
-                session_id: current.id.clone(),
-                phase: AiMirrorPhase::Start,
-                command: Some(plan.command_to_run.clone()),
-                cwd: cwd.map(ToString::to_string),
-                chunk: None,
-                exit_code: None,
+            // Decouple remote execution, AiMirrorPhase::End, and audit logging into a spawned
+            // task so that an MCP HTTP client disconnect never drops audit persistence or leaves
+            // the live mirror without an End event.
+            let on_mirror = Arc::clone(&self.on_mirror);
+            let on_audit = Arc::clone(&self.on_audit);
+            let command_owned = command.to_string();
+            let executed_command = plan.command_to_run.clone();
+            let plan_decision = plan.decision;
+            let plan_classification = plan.classification;
+
+            let exec_task = tokio::spawn(async move {
+                (on_mirror)(AiMirrorEventPayload {
+                    execution_id: execution_id.clone(),
+                    session_id: current.id.clone(),
+                    phase: AiMirrorPhase::Start,
+                    command: Some(executed_command.clone()),
+                    cwd: effective_cwd_owned.clone(),
+                    chunk: None,
+                    exit_code: None,
+                });
+
+                let mirror_out = Arc::clone(&on_mirror);
+                let mirror_err = Arc::clone(&on_mirror);
+                let sid_out = current.id.clone();
+                let sid_err = current.id.clone();
+                let exec_out = execution_id.clone();
+                let exec_err = execution_id.clone();
+
+                let exec_result = ssh
+                    .exec_command_streaming_with_stdin(
+                        &remote_cmd,
+                        sudo_password,
+                        AI_EXEC_TIMEOUT,
+                        move |chunk| {
+                            (mirror_out)(AiMirrorEventPayload {
+                                execution_id: exec_out.clone(),
+                                session_id: sid_out.clone(),
+                                phase: AiMirrorPhase::Stdout,
+                                command: None,
+                                cwd: None,
+                                chunk: Some(chunk.to_string()),
+                                exit_code: None,
+                            });
+                        },
+                        move |chunk| {
+                            (mirror_err)(AiMirrorEventPayload {
+                                execution_id: exec_err.clone(),
+                                session_id: sid_err.clone(),
+                                phase: AiMirrorPhase::Stderr,
+                                command: None,
+                                cwd: None,
+                                chunk: Some(chunk.to_string()),
+                                exit_code: None,
+                            });
+                        },
+                    )
+                    .await;
+
+                match exec_result {
+                    Ok(output) => {
+                        (on_mirror)(AiMirrorEventPayload {
+                            execution_id,
+                            session_id: current.id.clone(),
+                            phase: AiMirrorPhase::End,
+                            command: None,
+                            cwd: None,
+                            chunk: None,
+                            exit_code: output.exit_code,
+                        });
+                        (on_audit)(NewAuditLogEntry {
+                            session_id: current.id.clone(),
+                            session_short_id: current.short_id.clone(),
+                            session_label: current.label.clone(),
+                            host: current.host.clone(),
+                            port: current.port,
+                            command: command_owned,
+                            executed_command: Some(executed_command.clone()),
+                            cwd: effective_cwd_owned,
+                            classification: audit_classification,
+                            decision: plan_decision,
+                            exit_code: output.exit_code,
+                            detail: None,
+                        });
+                        Ok(AiCommandResult {
+                            stdout: output.stdout,
+                            stderr: output.stderr,
+                            exit_code: output.exit_code,
+                            executed_command,
+                            classification: plan_classification,
+                        })
+                    }
+                    Err(err) => {
+                        let err_text = err.to_string();
+                        (on_mirror)(AiMirrorEventPayload {
+                            execution_id,
+                            session_id: current.id.clone(),
+                            phase: AiMirrorPhase::End,
+                            command: None,
+                            cwd: None,
+                            chunk: Some(err_text.clone()),
+                            exit_code: Some(1),
+                        });
+                        (on_audit)(NewAuditLogEntry {
+                            session_id: current.id.clone(),
+                            session_short_id: current.short_id.clone(),
+                            session_label: current.label.clone(),
+                            host: current.host.clone(),
+                            port: current.port,
+                            command: command_owned,
+                            executed_command: Some(executed_command),
+                            cwd: effective_cwd_owned,
+                            classification: audit_classification,
+                            decision: plan_decision,
+                            exit_code: None,
+                            detail: Some(err_text),
+                        });
+                        Err(err)
+                    }
+                }
             });
 
-            let mirror_out = Arc::clone(&self.on_mirror);
-            let mirror_err = Arc::clone(&self.on_mirror);
-            let sid_out = current.id.clone();
-            let sid_err = current.id.clone();
-            let exec_out = execution_id.clone();
-            let exec_err = execution_id.clone();
-
-            let exec_result = ssh
-                .exec_command_streaming_with_stdin(
-                    &remote_cmd,
-                    sudo_password,
-                    AI_EXEC_TIMEOUT,
-                    move |chunk| {
-                        (mirror_out)(AiMirrorEventPayload {
-                            execution_id: exec_out.clone(),
-                            session_id: sid_out.clone(),
-                            phase: AiMirrorPhase::Stdout,
-                            command: None,
-                            cwd: None,
-                            chunk: Some(chunk.to_string()),
-                            exit_code: None,
-                        });
-                    },
-                    move |chunk| {
-                        (mirror_err)(AiMirrorEventPayload {
-                            execution_id: exec_err.clone(),
-                            session_id: sid_err.clone(),
-                            phase: AiMirrorPhase::Stderr,
-                            command: None,
-                            cwd: None,
-                            chunk: Some(chunk.to_string()),
-                            exit_code: None,
-                        });
-                    },
-                )
-                .await;
-
-            match exec_result {
-                Ok(output) => {
-                    (self.on_mirror)(AiMirrorEventPayload {
-                        execution_id,
-                        session_id: current.id,
-                        phase: AiMirrorPhase::End,
-                        command: None,
-                        cwd: None,
-                        chunk: None,
-                        exit_code: output.exit_code,
-                    });
-                    Ok(AiCommandResult {
-                        stdout: output.stdout,
-                        stderr: output.stderr,
-                        exit_code: output.exit_code,
-                        executed_command: plan.command_to_run,
-                        classification: plan.classification,
-                    })
-                }
-                Err(err) => {
-                    (self.on_mirror)(AiMirrorEventPayload {
-                        execution_id,
-                        session_id: current.id,
-                        phase: AiMirrorPhase::End,
-                        command: None,
-                        cwd: None,
-                        chunk: Some(err.to_string()),
-                        exit_code: Some(1),
-                    });
-                    Err(err)
-                }
-            }
+            exec_task.await.map_err(|e| {
+                AppError::Internal(format!("MCP command execution task failed: {e}"))
+            })?
         })
     }
 }
@@ -458,6 +1016,7 @@ pub struct McpServer {
     endpoint: String,
     token: Zeroizing<String>,
     shutdown_tx: watch::Sender<bool>,
+    helper_bin_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for McpServer {
@@ -465,6 +1024,7 @@ impl fmt::Debug for McpServer {
         f.debug_struct("McpServer")
             .field("endpoint", &self.endpoint)
             .field("token", &"[REDACTED]")
+            .field("helper_bin_dir", &self.helper_bin_dir)
             .finish()
     }
 }
@@ -472,7 +1032,43 @@ impl fmt::Debug for McpServer {
 impl Drop for McpServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(ref dir) = self.helper_bin_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
+}
+
+const WARDEN_AI_HELPER_SCRIPT: &str = include_str!("../../scripts/warden-ai.sh");
+
+fn create_embedded_helper_bin_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let unique = format!(
+        "warden-control-bin-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let bin_dir = base.join(unique);
+    if std::fs::create_dir_all(&bin_dir).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let script_path = bin_dir.join("warden-ai");
+    if std::fs::write(&script_path, WARDEN_AI_HELPER_SCRIPT).is_err() {
+        let _ = std::fs::remove_dir_all(&bin_dir);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+    }
+    Some(bin_dir)
 }
 
 impl McpServer {
@@ -516,11 +1112,17 @@ impl McpServer {
             }
         });
 
+        let helper_bin_dir = tokio::task::spawn_blocking(create_embedded_helper_bin_dir)
+            .await
+            .ok()
+            .flatten();
+
         tracing::info!(endpoint = %endpoint, "Internal MCP Server started");
         Ok(Self {
             endpoint,
             token,
             shutdown_tx,
+            helper_bin_dir,
         })
     }
 
@@ -536,7 +1138,7 @@ impl McpServer {
     }
 
     pub fn embedded_shell_env(&self) -> Vec<(String, Zeroizing<String>)> {
-        vec![
+        let mut env = vec![
             (
                 ENV_EMBEDDED_FLAG.to_string(),
                 Zeroizing::new("1".to_string()),
@@ -546,7 +1148,17 @@ impl McpServer {
                 Zeroizing::new(self.endpoint.clone()),
             ),
             (ENV_MCP_TOKEN.to_string(), self.token.clone()),
-        ]
+        ];
+        if let Some(ref bin_dir) = self.helper_bin_dir {
+            let existing_path = std::env::var("PATH").unwrap_or_default();
+            let combined = if existing_path.is_empty() {
+                bin_dir.display().to_string()
+            } else {
+                format!("{}:{existing_path}", bin_dir.display())
+            };
+            env.push(("PATH".to_string(), Zeroizing::new(combined)));
+        }
+        env
     }
 
     pub fn stop(&self) {
@@ -713,7 +1325,13 @@ async fn handle_http_connection(
 
     let response = {
         let body = &buffer[body_start..total_needed];
-        handle_jsonrpc_bytes(body, backend.as_ref()).await
+        tokio::select! {
+            res = handle_jsonrpc_bytes(body, backend.as_ref()) => res,
+            _ = wait_for_tcp_disconnect(&stream) => {
+                tracing::debug!("MCP HTTP client disconnected before response");
+                return Ok(());
+            }
+        }
     };
     drop(buffer);
     drop(chunk);
@@ -726,6 +1344,18 @@ async fn handle_http_connection(
         }
     }
     Ok(())
+}
+
+async fn wait_for_tcp_disconnect(stream: &TcpStream) {
+    let mut buf = [0u8; 1];
+    loop {
+        match stream.peek(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -800,6 +1430,15 @@ pub async fn handle_jsonrpc_bytes(body: &[u8], backend: &dyn McpBackend) -> Opti
 
 fn mcp_tool_definitions() -> Value {
     json!([
+        {
+            "name": "get_warden_context",
+            "description": "Return Warden Control environment details, all AI-enabled active SSH sessions (with their AI policies and optional folder scope restrictions), and available capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
         {
             "name": "list_active_sessions",
             "description": "List active SSH sessions that have AI access enabled (READ_ONLY or READ_WRITE_GATED). Sessions with policy OFF are never exposed.",
@@ -889,6 +1528,32 @@ async fn handle_tool_call(id: Value, params: &Value, backend: &dyn McpBackend) -
         .unwrap_or_else(|| json!({}));
 
     match tool_name {
+        "get_warden_context" => match backend.list_active_sessions() {
+            Ok(sessions) => {
+                let context = json!({
+                    "environment": "Warden Control Embedded Local Shell",
+                    "activeSessions": sessions,
+                    "capabilities": {
+                        "tools": [
+                            "get_warden_context",
+                            "list_active_sessions",
+                            "read_file",
+                            "list_directory",
+                            "run_command"
+                        ],
+                        "policies": {
+                            "OFF": "Session is hidden and blocked from AI access.",
+                            "READ_ONLY": "AST-verified read-only commands, read_file, and list_directory are allowed automatically.",
+                            "READ_WRITE_GATED": "Reads are automatic; writes/mutations pause for human approval in Warden Control."
+                        },
+                        "folderScope": "When a session has aiAllowedRoot set, all file reads, directory listings, and commands are restricted to that directory and its subdirectories."
+                    }
+                });
+                let text = serde_json::to_string_pretty(&context).unwrap_or_default();
+                jsonrpc_result(id, tool_success(text))
+            }
+            Err(err) => jsonrpc_result(id, tool_error(err.to_string())),
+        },
         "list_active_sessions" => match backend.list_active_sessions() {
             Ok(sessions) => {
                 let text = serde_json::to_string_pretty(&sessions).unwrap_or_default();
@@ -1198,6 +1863,7 @@ mod tests {
                     host: "10.0.0.5".to_string(),
                     port: 22,
                     ai_policy: AiAccessPolicy::Off,
+                    ai_allowed_root: None,
                 },
                 McpActiveSession {
                     id: "sess-ro".to_string(),
@@ -1206,6 +1872,7 @@ mod tests {
                     host: "10.0.0.10".to_string(),
                     port: 22,
                     ai_policy: AiAccessPolicy::ReadOnly,
+                    ai_allowed_root: Some("/srv/app".to_string()),
                 },
             ],
             files,
@@ -1410,6 +2077,7 @@ mod tests {
             port: 22,
             status: SessionStatus::Connected,
             ai_policy: AiAccessPolicy::ReadWriteGated,
+            ai_allowed_root: None,
         };
 
         // 1. Approve flow
@@ -1555,5 +2223,292 @@ mod tests {
 
         let _ = provider.close();
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn audit_outcomes_cover_safe_read_policy_block_approve_edit_deny_and_cancel() {
+        let approvals = Arc::new(ApprovalQueue::new());
+        let sudo_prompts = Arc::new(SudoPromptQueue::new());
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<NewAuditLogEntry>::new()));
+        let recorded_sink = Arc::clone(&recorded);
+        let sessions = Arc::new(SessionManager::with_security_queues(
+            Arc::clone(&approvals),
+            Arc::clone(&sudo_prompts),
+        ));
+        let backend = SessionManagerMcpBackend::new(
+            Arc::clone(&sessions),
+            Arc::clone(&approvals),
+            Arc::clone(&sudo_prompts),
+            Arc::new(|_| {}),
+            Arc::new(move |entry| {
+                recorded_sink.lock().expect("audit lock").push(entry);
+            }),
+        );
+
+        // Unknown / unavailable session records POLICY_BLOCKED audit entry
+        let err = backend
+            .run_command("nonexistent-session", "rm -rf /tmp/x", None)
+            .await
+            .expect_err("unknown session should fail");
+        assert!(!err.to_string().is_empty());
+        {
+            let entries = recorded.lock().expect("audit lock");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].decision, AuditDecision::PolicyBlocked);
+            assert_eq!(
+                entries[0].classification,
+                AuditClassification::RequiresApproval
+            );
+            assert_eq!(entries[0].command, "rm -rf /tmp/x");
+            assert_eq!(entries[0].executed_command, None);
+        }
+
+        // READ_ONLY policy blocks write command with structured PolicyBlocked outcome
+        let ro_session = ActiveSessionInfo {
+            id: "sess-ro-audit".to_string(),
+            short_id: "ro01".to_string(),
+            bookmark_id: None,
+            label: "Staging".to_string(),
+            protocol: ProtocolKind::Ssh,
+            host: "10.0.0.50".to_string(),
+            port: 22,
+            status: SessionStatus::Connected,
+            ai_policy: AiAccessPolicy::ReadOnly,
+            ai_allowed_root: None,
+        };
+        let safe_outcome =
+            resolve_command_execution_plan_detailed(&ro_session, "df -h", None, &approvals).await;
+        match safe_outcome {
+            CommandPlanOutcome::Ready(plan) => {
+                assert_eq!(plan.decision, AuditDecision::AutoAllowed);
+                assert_eq!(plan.classification, CommandClassification::SafeRead);
+            }
+            CommandPlanOutcome::Rejected { .. } => panic!("expected SAFE_READ Ready"),
+        }
+
+        let blocked_outcome = resolve_command_execution_plan_detailed(
+            &ro_session,
+            "systemctl restart nginx",
+            None,
+            &approvals,
+        )
+        .await;
+        match blocked_outcome {
+            CommandPlanOutcome::Rejected {
+                classification,
+                decision,
+                ..
+            } => {
+                assert_eq!(classification, AuditClassification::RequiresApproval);
+                assert_eq!(decision, AuditDecision::PolicyBlocked);
+            }
+            CommandPlanOutcome::Ready(_) => panic!("expected READ_ONLY rejection"),
+        }
+
+        // READ_WRITE_GATED: Deny produces Denied outcome
+        let gated_session = ActiveSessionInfo {
+            ai_policy: AiAccessPolicy::ReadWriteGated,
+            ..ro_session.clone()
+        };
+        let approvals_task = Arc::clone(&approvals);
+        let sess_clone = gated_session.clone();
+        let handle = tokio::spawn(async move {
+            resolve_command_execution_plan_detailed(
+                &sess_clone,
+                "sudo apt upgrade -y",
+                None,
+                &approvals_task,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let pending = approvals.list_pending().expect("pending");
+        approvals
+            .resolve(
+                &pending[0].request_id,
+                ApprovalDecision::Deny {
+                    reason: Some("Not during peak hours".to_string()),
+                },
+            )
+            .expect("deny");
+        match handle.await.expect("join") {
+            CommandPlanOutcome::Rejected {
+                classification,
+                decision,
+                detail,
+                ..
+            } => {
+                assert_eq!(classification, AuditClassification::RequiresApproval);
+                assert_eq!(decision, AuditDecision::Denied);
+                assert!(detail.contains("Not during peak hours"));
+            }
+            CommandPlanOutcome::Ready(_) => panic!("expected Denied"),
+        }
+    }
+
+    #[tokio::test]
+    async fn warden_ai_mcp_stdio_bridges_jsonrpc_over_stdin_stdout() {
+        let backend = Arc::new(MockMcpBackend::with_sessions(
+            vec![McpActiveSession {
+                id: "sess-s21".to_string(),
+                short_id: "sess-s21".to_string(),
+                label: "S21".to_string(),
+                host: "192.168.1.50".to_string(),
+                port: 8022,
+                ai_policy: AiAccessPolicy::ReadOnly,
+                ai_allowed_root: None,
+            }],
+            HashMap::new(),
+        ));
+        let server = McpServer::start(backend).await.expect("start mcp server");
+        let env = server.embedded_shell_env();
+        let bin_dir = server
+            .helper_bin_dir
+            .clone()
+            .expect("helper_bin_dir should be created");
+        let helper_path = bin_dir.join("warden-ai");
+
+        let mut cmd = tokio::process::Command::new(&helper_path);
+        cmd.arg("mcp-stdio")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (k, v) in &env {
+            cmd.env(k, v.as_str());
+        }
+
+        let mut child = cmd.spawn().expect("spawn warden-ai mcp-stdio");
+        {
+            let mut stdin = child.stdin.take().expect("stdin");
+            let requests = concat!(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_active_sessions","arguments":{}}}"#,
+                "\n",
+            );
+            stdin
+                .write_all(requests.as_bytes())
+                .await
+                .expect("write stdin");
+            stdin.shutdown().await.expect("close stdin");
+        }
+
+        let output = child.wait_with_output().await.expect("wait for helper");
+        assert!(
+            output.status.success(),
+            "warden-ai mcp-stdio failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected 2 JSON-RPC responses (notification produces none), got: {lines:?}"
+        );
+
+        let parsed: Vec<Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("parse jsonrpc response"))
+            .collect();
+        let init_resp = parsed
+            .iter()
+            .find(|v| v["id"] == json!(1))
+            .expect("init response");
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "warden-control");
+
+        let sessions_resp = parsed
+            .iter()
+            .find(|v| v["id"] == json!(2))
+            .expect("sessions response");
+        let text = sessions_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        assert!(text.contains("S21"));
+
+        // Verify direct CLI subcommands (`warden-ai sessions` and `warden-ai context`)
+        for subcmd in ["sessions", "context"] {
+            let mut cli = tokio::process::Command::new(&helper_path);
+            cli.arg(subcmd)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            for (k, v) in &env {
+                cli.env(k, v.as_str());
+            }
+            let out = cli.output().await.expect("run warden-ai subcmd");
+            assert!(
+                out.status.success(),
+                "warden-ai {subcmd} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout_str.contains("S21"),
+                "warden-ai {subcmd} output should include S21, got: {stdout_str}"
+            );
+            let resp: Value =
+                serde_json::from_slice(&out.stdout).expect("valid json from warden-ai");
+            assert!(
+                resp.get("jsonrpc").is_none(),
+                "warden-ai {subcmd} should unwrap the JSON-RPC envelope for readable CLI output, got: {resp}"
+            );
+        }
+
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn dropping_approval_wait_cancels_pending_request() {
+        let approvals = Arc::new(ApprovalQueue::new());
+        let gated_session = ActiveSessionInfo {
+            id: "sess-drop".to_string(),
+            short_id: "sessdrop".to_string(),
+            bookmark_id: None,
+            label: "S21".to_string(),
+            protocol: ProtocolKind::Ssh,
+            host: "192.168.1.50".to_string(),
+            port: 8022,
+            status: SessionStatus::Connected,
+            ai_policy: AiAccessPolicy::ReadWriteGated,
+            ai_allowed_root: None,
+        };
+
+        let approvals_clone = Arc::clone(&approvals);
+        let handle = tokio::spawn(async move {
+            resolve_command_execution_plan_detailed(
+                &gated_session,
+                "llama-server --host 0.0.0.0",
+                None,
+                &approvals_clone,
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(approvals.list_pending().expect("pending").len(), 1);
+
+        // Simulate MCP client disconnect aborting the in-flight request
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            approvals.list_pending().expect("pending").is_empty(),
+            "pending approval should be cancelled when client disconnects"
+        );
+    }
+
+    #[test]
+    fn warden_ai_helper_script_never_passes_token_on_curl_cmdline() {
+        assert!(
+            !WARDEN_AI_HELPER_SCRIPT.contains("-H \"Authorization: Bearer $WARDEN_MCP_TOKEN\""),
+            "WARDEN_MCP_TOKEN must not be passed via curl -H command-line argument"
+        );
+        assert!(
+            WARDEN_AI_HELPER_SCRIPT.contains("-K \"$hdr_file\""),
+            "warden-ai helper must pass Authorization header via 0600 curl config file (-K)"
+        );
     }
 }

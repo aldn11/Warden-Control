@@ -10,7 +10,7 @@ export function VaultStatusBadge() {
       }}
     >
       <Lock className="h-3 w-3" />
-      <span>Cofre</span>
+      <span>Vault</span>
     </span>
   );
 }

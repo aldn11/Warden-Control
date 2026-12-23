@@ -23,7 +23,7 @@ describe("WC-002 Theme Engine", () => {
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: "Select theme" }));
-    expect(screen.getByRole("dialog", { name: "Selecionar tema" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Select theme" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Nord/i }));
     expect(

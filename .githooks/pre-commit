@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -z "$staged_files" ] && exit 0
+
+# 1. Shell & packaging syntax + argv secret check (instant)
+if printf '%s\n' "$staged_files" | grep -Eq '^(src-tauri/scripts/warden-ai\.sh|packaging/arch/PKGBUILD)$'; then
+  sh -n src-tauri/scripts/warden-ai.sh
+  bash -n packaging/arch/PKGBUILD
+  if grep -En -- '-H[[:space:]].*\$(\{)?WARDEN_MCP_TOKEN' src-tauri/scripts/warden-ai.sh; then
+    echo "ERROR: WARDEN_MCP_TOKEN must never be passed via curl -H; use curl -K with a 0600 config file." >&2
+    exit 1
+  fi
+fi
+
+# 2. Rust formatting check (instant)
+if printf '%s\n' "$staged_files" | grep -Eq '^src-tauri/.*\.rs$'; then
+  (cd src-tauri && cargo fmt --check)
+fi
+
+# 3. ESLint on staged frontend files only (fast)
+staged_ts="$(printf '%s\n' "$staged_files" | grep -E '^src/.*\.(ts|tsx|js|jsx)$' || true)"
+if [ -n "$staged_ts" ]; then
+  # shellcheck disable=SC2086
+  npx eslint --max-warnings 0 $staged_ts
+fi

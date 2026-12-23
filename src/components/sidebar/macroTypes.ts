@@ -1,9 +1,10 @@
 import {
   formatKeyboardEventShortcut,
+  formatRecordedShortcut,
   RESERVED_SHORTCUTS,
 } from "../../lib/shortcuts";
 
-export { formatKeyboardEventShortcut };
+export { formatKeyboardEventShortcut, formatRecordedShortcut };
 
 export interface MacroRecord {
   id: string;

@@ -1245,6 +1245,430 @@ fn is_safe_tar_command(args: &[String], state: &mut WalkState) -> bool {
     true
 }
 
+/// Lexically normalizes a POSIX path (resolving `.` and `..` segments).
+pub fn normalize_posix_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Resolves `candidate` against `base_dir` and normalizes lexically.
+pub fn resolve_posix_path(base_dir: &str, candidate: &str) -> String {
+    let trimmed = candidate.trim();
+    if trimmed.starts_with('/') {
+        normalize_posix_path(trimmed)
+    } else {
+        normalize_posix_path(&format!("{}/{}", base_dir.trim_end_matches('/'), trimmed))
+    }
+}
+
+/// Returns true iff `path` equals `allowed_root` or is a descendant of `allowed_root`.
+pub fn is_path_within_root(path: &str, allowed_root: &str) -> bool {
+    let norm_path = normalize_posix_path(path);
+    let norm_root = normalize_posix_path(allowed_root);
+    if norm_root == "/" {
+        return true;
+    }
+    norm_path == norm_root || norm_path.starts_with(&format!("{norm_root}/"))
+}
+
+/// Uses `tree-sitter-bash` to verify that a shell command does not reference paths
+/// outside `allowed_root` (via absolute paths, `..` traversal, `~` home expansion,
+/// dynamic variable/command expansions, unescaped/ANSI-C quoting, attached flags, or
+/// cumulative `cd` / `pushd` / `popd` sequences). Fails closed on syntax errors.
+pub fn validate_command_within_root(
+    command: &str,
+    effective_cwd: &str,
+    allowed_root: &str,
+) -> AppResult<()> {
+    let norm_root = normalize_posix_path(allowed_root);
+    let norm_cwd = normalize_posix_path(effective_cwd);
+    if !is_path_within_root(&norm_cwd, &norm_root) {
+        return Err(AppError::Validation(format!(
+            "Working directory '{norm_cwd}' is outside the allowed AI folder scope '{norm_root}'"
+        )));
+    }
+
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .map_err(|e| AppError::Internal(format!("Failed to initialize bash AST parser: {e}")))?;
+
+    let tree = parser
+        .parse(trimmed, None)
+        .ok_or_else(|| AppError::Internal("Failed to parse command into bash AST".to_string()))?;
+
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err(AppError::Validation(format!(
+            "Command contains shell syntax errors and cannot be verified against AI folder scope '{norm_root}'"
+        )));
+    }
+
+    let mut current_cwd = norm_cwd;
+    let mut violation: Option<String> = None;
+    inspect_scope_node(
+        root,
+        trimmed.as_bytes(),
+        &mut current_cwd,
+        &norm_root,
+        &mut violation,
+    );
+
+    if let Some(msg) = violation {
+        return Err(AppError::Validation(msg));
+    }
+    Ok(())
+}
+
+fn contains_scope_unsafe_expansion(node: Node<'_>) -> Option<&'static str> {
+    match node.kind() {
+        "expansion" | "simple_expansion" => Some("Variable expansion"),
+        "command_substitution" => Some("Command substitution"),
+        "process_substitution" => Some("Process substitution"),
+        "arithmetic_expansion" => Some("Arithmetic expansion"),
+        "brace_expansion" => Some("Brace expansion"),
+        "tilde_expansion" => Some("Home tilde expansion"),
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if let Some(kind) = contains_scope_unsafe_expansion(child) {
+                    return Some(kind);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn inspect_scope_node(
+    node: Node<'_>,
+    src: &[u8],
+    current_cwd: &mut String,
+    allowed_root: &str,
+    violation: &mut Option<String>,
+) {
+    if violation.is_some() {
+        return;
+    }
+
+    if node.is_error() || node.is_missing() {
+        *violation = Some(format!(
+            "Malformed shell syntax cannot be verified against AI folder scope '{allowed_root}'"
+        ));
+        return;
+    }
+
+    if let Some(kind) = match node.kind() {
+        "expansion" | "simple_expansion" => Some("Variable expansion"),
+        "command_substitution" => Some("Command substitution"),
+        "process_substitution" => Some("Process substitution"),
+        "arithmetic_expansion" => Some("Arithmetic expansion"),
+        "brace_expansion" => Some("Brace expansion"),
+        "tilde_expansion" => Some("Home tilde expansion"),
+        _ => None,
+    } {
+        *violation = Some(format!(
+            "{kind} is not permitted under AI folder scope '{allowed_root}'"
+        ));
+        return;
+    }
+
+    match node.kind() {
+        "subshell" => {
+            let mut sub_cwd = current_cwd.clone();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                inspect_scope_node(child, src, &mut sub_cwd, allowed_root, violation);
+                if violation.is_some() {
+                    return;
+                }
+            }
+            return;
+        }
+        "list" => {
+            // For `cmd1 || cmd2`, `cmd2` only executes if `cmd1` failed, so any `cd` in `cmd1`
+            // must not be assumed to have taken effect for `cmd2`.
+            let mut is_or_list = false;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if !child.is_named() && node_text(child, src).trim() == "||" {
+                    is_or_list = true;
+                    break;
+                }
+            }
+            if is_or_list {
+                let saved_cwd = current_cwd.clone();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if !child.is_named() {
+                        continue;
+                    }
+                    let mut branch_cwd = saved_cwd.clone();
+                    inspect_scope_node(child, src, &mut branch_cwd, allowed_root, violation);
+                    if violation.is_some() {
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+        "command" => {
+            let mut cursor = node.walk();
+            let mut cmd_name: Option<String> = None;
+            let mut args: Vec<String> = Vec::new();
+
+            for child in node.children(&mut cursor) {
+                if violation.is_some() {
+                    return;
+                }
+                if !child.is_named() {
+                    continue;
+                }
+                match child.kind() {
+                    "command_name" => {
+                        if let Some(kind) = contains_scope_unsafe_expansion(child) {
+                            *violation = Some(format!(
+                                "{kind} in command name is not permitted under AI folder scope '{allowed_root}'"
+                            ));
+                            return;
+                        }
+                        let name = extract_unquoted_text(child, src);
+                        cmd_name = Some(name.trim().to_string());
+                    }
+                    "file_redirect" => {
+                        inspect_scope_node(child, src, current_cwd, allowed_root, violation);
+                    }
+                    "heredoc_redirect" | "herestring_redirect" => {
+                        *violation = Some(format!(
+                            "Redirection construct '{}' is not permitted under AI folder scope '{allowed_root}'",
+                            child.kind()
+                        ));
+                        return;
+                    }
+                    "variable_assignment" => {
+                        if let Some(kind) = contains_scope_unsafe_expansion(child) {
+                            *violation = Some(format!(
+                                "{kind} in assignment is not permitted under AI folder scope '{allowed_root}'"
+                            ));
+                            return;
+                        }
+                        let raw_val = extract_unquoted_text(child, src);
+                        if let Some((_, rhs)) = raw_val.split_once('=') {
+                            check_token_scope(rhs, false, current_cwd, allowed_root, violation);
+                        }
+                    }
+                    _ => {
+                        if let Some(kind) = contains_scope_unsafe_expansion(child) {
+                            *violation = Some(format!(
+                                "{kind} in arguments is not permitted under AI folder scope '{allowed_root}'"
+                            ));
+                            return;
+                        }
+                        args.push(extract_unquoted_text(child, src));
+                    }
+                }
+            }
+
+            if violation.is_some() {
+                return;
+            }
+
+            let base_cmd = cmd_name
+                .as_deref()
+                .map(command_basename)
+                .unwrap_or_default();
+
+            if base_cmd == "popd" {
+                *violation = Some(format!(
+                    "'popd' is not permitted under AI folder scope '{allowed_root}'"
+                ));
+                return;
+            }
+
+            if base_cmd == "cd" || base_cmd == "pushd" {
+                let mut target: Option<&str> = None;
+                let mut after_double_dash = false;
+                for arg in &args {
+                    if !after_double_dash && arg == "--" {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    if !after_double_dash
+                        && (arg == "-L" || arg == "-P" || arg == "-e" || arg == "-@")
+                    {
+                        continue;
+                    }
+                    target = Some(arg.as_str());
+                    break;
+                }
+
+                let Some(dir_target) = target else {
+                    *violation = Some(format!(
+                        "'{base_cmd}' without an explicit target directory is not permitted under AI folder scope '{allowed_root}'"
+                    ));
+                    return;
+                };
+
+                check_token_scope(dir_target, true, current_cwd, allowed_root, violation);
+                if violation.is_some() {
+                    return;
+                }
+                *current_cwd = resolve_posix_path(current_cwd, dir_target);
+                return;
+            }
+
+            for arg in &args {
+                check_token_scope(arg, false, current_cwd, allowed_root, violation);
+                if violation.is_some() {
+                    return;
+                }
+            }
+            return;
+        }
+        "file_redirect" => {
+            let raw = node_text(node, src).trim();
+            let normalized: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+            if normalized == "2>&1" || normalized == "2>/dev/null" {
+                return;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if violation.is_some() {
+                    return;
+                }
+                if !child.is_named() || child.kind() == "file_descriptor" {
+                    continue;
+                }
+                if let Some(kind) = contains_scope_unsafe_expansion(child) {
+                    *violation = Some(format!(
+                        "{kind} in redirection is not permitted under AI folder scope '{allowed_root}'"
+                    ));
+                    return;
+                }
+                let target = extract_unquoted_text(child, src);
+                check_token_scope(&target, false, current_cwd, allowed_root, violation);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        inspect_scope_node(child, src, current_cwd, allowed_root, violation);
+        if violation.is_some() {
+            return;
+        }
+    }
+}
+
+fn check_token_scope(
+    token: &str,
+    is_cd_target: bool,
+    cwd: &str,
+    allowed_root: &str,
+    violation: &mut Option<String>,
+) {
+    if token.is_empty() {
+        return;
+    }
+
+    if is_cd_target && token == "-" {
+        *violation = Some(format!(
+            "'cd -' is not permitted under AI folder scope '{allowed_root}'"
+        ));
+        return;
+    }
+
+    if !is_cd_target && token.starts_with('-') {
+        if let Some((_, rhs)) = token.split_once('=') {
+            check_path_value_scope(rhs, false, cwd, allowed_root, violation);
+            return;
+        }
+        // Short flag with attached value, e.g. `-C/etc`, `-C../secret`, `-f~/file`, `-abc/etc/passwd`
+        if !token.starts_with("--") && token.len() > 2 {
+            let attached = &token[2..];
+            check_path_value_scope(attached, false, cwd, allowed_root, violation);
+            if violation.is_some() {
+                return;
+            }
+        }
+        // Catch combined short flags with an embedded path like `-xzf/etc/passwd` or `-xzf../etc`
+        let rest = &token[1..];
+        if let Some(pos) = rest.find("..") {
+            check_path_value_scope(&rest[pos..], false, cwd, allowed_root, violation);
+            if violation.is_some() {
+                return;
+            }
+        }
+        if let Some(pos) = rest.find('/') {
+            check_path_value_scope(&rest[pos..], false, cwd, allowed_root, violation);
+            if violation.is_some() {
+                return;
+            }
+        }
+        if let Some(pos) = rest.find('~') {
+            check_path_value_scope(&rest[pos..], false, cwd, allowed_root, violation);
+        }
+        return;
+    }
+
+    check_path_value_scope(token, is_cd_target, cwd, allowed_root, violation);
+}
+
+fn check_path_value_scope(
+    value: &str,
+    is_cd_target: bool,
+    cwd: &str,
+    allowed_root: &str,
+    violation: &mut Option<String>,
+) {
+    if value.is_empty() {
+        return;
+    }
+
+    if value.starts_with('~') {
+        *violation = Some(format!(
+            "Path '{value}' uses home expansion '~' which may escape allowed AI folder scope '{allowed_root}'"
+        ));
+        return;
+    }
+
+    let looks_like_path = value.starts_with('/')
+        || value == ".."
+        || value.starts_with("../")
+        || value.contains("/../")
+        || value.ends_with("/..")
+        || is_cd_target;
+
+    if looks_like_path {
+        let resolved = resolve_posix_path(cwd, value);
+        if !is_path_within_root(&resolved, allowed_root) {
+            *violation = Some(format!(
+                "Path '{value}' resolves to '{resolved}', which is outside the allowed AI folder scope '{allowed_root}'"
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,5 +1947,71 @@ mod tests {
         for cmd in safe_cases {
             assert_safe(cmd);
         }
+    }
+
+    #[test]
+    fn scope_guard_allows_subfolders_and_blocks_escapes() {
+        assert!(validate_command_within_root("ls -la", "/srv/app", "/srv/app").is_ok());
+        assert!(validate_command_within_root("ls 2>/dev/null", "/srv/app", "/srv/app").is_ok());
+        assert!(validate_command_within_root("cat src/main.rs", "/srv/app", "/srv/app").is_ok());
+        assert!(
+            validate_command_within_root("cat /srv/app/sub/file.txt", "/srv/app", "/srv/app")
+                .is_ok()
+        );
+        assert!(validate_command_within_root(
+            "cd sub && ls && cd .. && ls",
+            "/srv/app",
+            "/srv/app"
+        )
+        .is_ok());
+
+        let blocked_escapes = [
+            "cat ../secret.env",
+            "cat /etc/passwd",
+            "ls ~/.ssh",
+            "cd /tmp && ls",
+            "ls /srv/app2/file",
+            // Bare cd / pushd / popd / cd -
+            "cd",
+            "cd && ls",
+            "cd -L",
+            "cd --",
+            "cd -",
+            "pushd",
+            "popd",
+            // Cumulative cd traversal
+            "cd sub && cd ../..",
+            "cd .. && cd ..",
+            "cd sub || cd ..",
+            "(cd sub && cd ../..)",
+            // ANSI-C quoting & backslash escaping
+            "cat $'/etc/passwd'",
+            "cat $'/\\x65tc/passwd'",
+            "cat \\/etc/passwd",
+            "cat \"/e\"\"tc\"/passwd",
+            // Variable & command expansions
+            "cat $HOME/.bashrc",
+            "cat ${HOME}/.bashrc",
+            "cat $(echo /etc/passwd)",
+            "cat `echo /etc/passwd`",
+            // Attached flags
+            "git -C/etc status",
+            "git -C../secret status",
+            "tar -xzf/etc/passwd",
+            "grep --file=/etc/passwd root",
+            // Syntax errors fail closed
+            "cat '/etc/passwd",
+        ];
+        for cmd in blocked_escapes {
+            assert!(
+                validate_command_within_root(cmd, "/srv/app", "/srv/app").is_err(),
+                "expected folder scope to block: {cmd}"
+            );
+        }
+        // Cumulative `cd .. && cd ..` starting from a subfolder still escapes `/srv/app`
+        assert!(
+            validate_command_within_root("cd .. && cd ..", "/srv/app/sub", "/srv/app").is_err(),
+            "expected cumulative cd .. && cd .. from subfolder to be blocked"
+        );
     }
 }

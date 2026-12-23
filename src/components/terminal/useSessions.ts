@@ -69,6 +69,7 @@ export function useSessions() {
                 ? {
                     ...tab,
                     aiPolicy: payload.aiPolicy,
+                    aiAllowedRoot: payload.aiAllowedRoot ?? null,
                   }
                 : tab,
             ),
@@ -221,7 +222,13 @@ export function useSessions() {
         );
         setTabs((prev) =>
           prev.map((tab) =>
-            tab.id === sessionId ? { ...tab, aiPolicy: updated.aiPolicy } : tab,
+            tab.id === sessionId
+              ? {
+                  ...tab,
+                  aiPolicy: updated.aiPolicy,
+                  aiAllowedRoot: updated.aiAllowedRoot ?? tab.aiAllowedRoot ?? null,
+                }
+              : tab,
           ),
         );
       } catch (err) {
@@ -230,6 +237,58 @@ export function useSessions() {
     },
     [tabs],
   );
+
+  const setAiScope = useCallback(
+    async (sessionId: string, allowedRoot: string | null) => {
+      setConnectionError(null);
+      try {
+        const current = tabs.find((t) => t.id === sessionId);
+        const updated = await invokeOrDevMock<ActiveSessionInfo>(
+          "session_set_ai_scope",
+          {
+            sessionId,
+            allowedRoot,
+          },
+          () => ({
+            ...(current ?? {
+              id: sessionId,
+              shortId: shortIdFromUuid(sessionId),
+              bookmarkId: null,
+              label: "SSH",
+              protocol: "ssh" as const,
+              host: "localhost",
+              port: 22,
+              status: "connected" as const,
+              aiPolicy: "OFF" as const,
+            }),
+            aiAllowedRoot: allowedRoot,
+          }),
+        );
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === sessionId
+              ? { ...tab, aiAllowedRoot: updated.aiAllowedRoot ?? null }
+              : tab,
+          ),
+        );
+      } catch (err) {
+        setConnectionError(extractError(err));
+      }
+    },
+    [tabs],
+  );
+
+  const sendInput = useCallback(async (sessionId: string, data: string) => {
+    try {
+      await invokeOrDevMock<void>(
+        "session_write_input",
+        { sessionId, data },
+        () => undefined,
+      );
+    } catch (err) {
+      setConnectionError(extractError(err));
+    }
+  }, []);
 
   return {
     tabs,
@@ -242,5 +301,7 @@ export function useSessions() {
     closeTab,
     reconnectTab,
     setAiPolicy,
+    setAiScope,
+    sendInput,
   };
 }

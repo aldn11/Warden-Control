@@ -41,7 +41,7 @@ export function ThemeSelectorModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Selecionar tema"
+      aria-label="Select theme"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
@@ -63,12 +63,12 @@ export function ThemeSelectorModal({
               className="h-4 w-4"
               style={{ color: "var(--wc-accent)" }}
             />
-            <h2 className="text-sm font-semibold">Aparência e Temas</h2>
+            <h2 className="text-sm font-semibold">Appearance & Themes</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fechar seletor de temas"
+            aria-label="Close theme selector"
             className="rounded p-1 hover:opacity-80"
             style={{ color: "var(--wc-fg-muted)" }}
           >
@@ -96,8 +96,8 @@ export function ThemeSelectorModal({
               <div className="font-medium">Omarchy Sync</div>
               <div className="text-[11px]" style={{ color: "var(--wc-fg-muted)" }}>
                 {omarchyAvailable
-                  ? "Sincronizado com ~/.config/omarchy/current/theme/"
-                  : "Diretório Omarchy ausente (fallback: Tokyo Night)"}
+                  ? "Synced with ~/.config/omarchy/current/theme/"
+                  : "Omarchy theme directory not found (fallback: Tokyo Night)"}
               </div>
             </div>
             {selectedThemeId === "omarchy" && (
@@ -112,7 +112,7 @@ export function ThemeSelectorModal({
             className="pt-2 text-[11px] font-medium uppercase tracking-wider"
             style={{ color: "var(--wc-fg-muted)" }}
           >
-            Temas Embutidos
+            Built-in Themes
           </div>
 
           {builtinThemes.map((theme) => {

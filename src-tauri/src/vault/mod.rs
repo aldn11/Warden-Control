@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod bookmarks;
 pub mod credentials;
 pub mod crypto;
@@ -431,6 +432,7 @@ fn initialize_schema(conn: &Connection) -> AppResult<()> {
         ",
     )
     .map_err(|e| AppError::Storage(format!("Falha ao criar schema do cofre: {e}")))?;
+    audit::ensure_audit_schema(conn)?;
     Ok(())
 }
 

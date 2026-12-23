@@ -1,0 +1,87 @@
+# Maintainer: Warden Control Maintainers
+pkgname=warden-control
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Linux-first remote session manager and secure MCP control plane for AI agents"
+arch=('x86_64' 'aarch64')
+url="https://github.com/warden-control/warden-control"
+license=('MIT')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'openssl'
+  'hicolor-icon-theme'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'nodejs'
+  'npm'
+)
+options=('!lto')
+
+_repo_root() {
+  cd "$startdir/../.." && pwd
+}
+
+prepare() {
+  local root
+  root="$(_repo_root)"
+  rm -rf "$srcdir/$pkgname-$pkgver"
+  mkdir -p "$srcdir/$pkgname-$pkgver"
+
+  tar -C "$root" \
+    --exclude='.git' \
+    --exclude='node_modules' \
+    --exclude='dist' \
+    --exclude='src-tauri/target' \
+    --exclude='packaging/arch/src' \
+    --exclude='packaging/arch/pkg' \
+    --exclude='*.pkg.tar.*' \
+    -cf - . | tar -C "$srcdir/$pkgname-$pkgver" -xf -
+}
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export CARGO_INCREMENTAL=0
+
+  if [ -f package-lock.json ]; then
+    npm ci --no-audit --no-fund
+  else
+    npm install --no-audit --no-fund
+  fi
+
+  npm run build
+
+  cargo build --release --manifest-path src-tauri/Cargo.toml --locked
+}
+
+package() {
+  local workdir="$srcdir/$pkgname-$pkgver"
+
+  install -Dm755 "$srcdir/target/release/warden-control" \
+    "$pkgdir/usr/bin/warden-control"
+
+  install -Dm644 "$workdir/packaging/warden-control.desktop" \
+    "$pkgdir/usr/share/applications/warden-control.desktop"
+
+  install -Dm644 "$workdir/packaging/warden-control.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/warden-control.svg"
+
+  install -Dm644 "$workdir/src-tauri/icons/32x32.png" \
+    "$pkgdir/usr/share/icons/hicolor/32x32/apps/warden-control.png"
+
+  install -Dm644 "$workdir/src-tauri/icons/128x128.png" \
+    "$pkgdir/usr/share/icons/hicolor/128x128/apps/warden-control.png"
+
+  install -Dm644 "$workdir/src-tauri/icons/256x256.png" \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/warden-control.png"
+
+  install -Dm644 "$workdir/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  install -Dm644 "$workdir/README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

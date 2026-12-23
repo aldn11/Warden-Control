@@ -41,13 +41,13 @@ export function SessionsPanel({
           }}
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>Sessão</span>
+          <span>Session</span>
         </button>
         <button
           type="button"
           onClick={onOpenLocalShell}
-          title="Abrir Shell Local"
-          aria-label="Abrir Shell Local"
+          title="Open Local Shell"
+          aria-label="Open Local Shell"
           className="rounded p-1.5"
           style={{
             backgroundColor: "var(--wc-bg-surface)",
@@ -59,8 +59,8 @@ export function SessionsPanel({
         <button
           type="button"
           onClick={onOpenCredentials}
-          title="Lista de Usuários"
-          aria-label="Lista de Usuários"
+          title="User Credentials"
+          aria-label="User Credentials"
           className="rounded p-1.5"
           style={{
             backgroundColor: "var(--wc-bg-surface)",
@@ -77,8 +77,8 @@ export function SessionsPanel({
           style={{ color: "var(--wc-fg-muted)" }}
         >
           <Server className="h-6 w-6 opacity-50" />
-          <p>Nenhum bookmark cadastrado.</p>
-          <p className="text-[11px]">Clique em + Sessão para começar.</p>
+          <p>No bookmarks yet.</p>
+          <p className="text-[11px]">Click + Session to get started.</p>
         </div>
       ) : (
         <ul className="space-y-1">
@@ -139,7 +139,7 @@ export function SessionsPanel({
                     e.stopPropagation();
                     onEditBookmark(bm);
                   }}
-                  aria-label={`Editar ${bm.name}`}
+                  aria-label={`Edit ${bm.name}`}
                   className="rounded p-1 hover:opacity-80"
                   style={{ color: "var(--wc-fg-muted)" }}
                 >
@@ -151,7 +151,7 @@ export function SessionsPanel({
                     e.stopPropagation();
                     onDeleteBookmark(bm.id);
                   }}
-                  aria-label={`Excluir ${bm.name}`}
+                  aria-label={`Delete ${bm.name}`}
                   className="rounded p-1 hover:opacity-80"
                   style={{ color: "var(--wc-error)" }}
                 >

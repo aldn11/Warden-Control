@@ -19,18 +19,18 @@ describe("WC-003 VaultUnlockModal", () => {
       />,
     );
 
-    await user.type(screen.getByLabelText("Senha Mestra"), "secret123");
-    await user.type(screen.getByLabelText("Confirmar Senha Mestra"), "different");
-    await user.click(screen.getByRole("button", { name: "Criar Cofre" }));
+    await user.type(screen.getByLabelText("Master Password"), "secret123");
+    await user.type(screen.getByLabelText("Confirm Master Password"), "different");
+    await user.click(screen.getByRole("button", { name: "Create Vault" }));
 
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "As senhas informadas não coincidem",
+      "Passwords do not match",
     );
     expect(onCreate).not.toHaveBeenCalled();
 
-    await user.clear(screen.getByLabelText("Confirmar Senha Mestra"));
-    await user.type(screen.getByLabelText("Confirmar Senha Mestra"), "secret123");
-    await user.click(screen.getByRole("button", { name: "Criar Cofre" }));
+    await user.clear(screen.getByLabelText("Confirm Master Password"));
+    await user.type(screen.getByLabelText("Confirm Master Password"), "secret123");
+    await user.click(screen.getByRole("button", { name: "Create Vault" }));
 
     expect(onCreate).toHaveBeenCalledWith("secret123");
   });
@@ -50,7 +50,7 @@ describe("WC-003 VaultUnlockModal", () => {
       />,
     );
 
-    await user.type(screen.getByLabelText("Senha Mestra"), "my-master-key{Enter}");
+    await user.type(screen.getByLabelText("Master Password"), "my-master-key{Enter}");
     expect(onUnlock).toHaveBeenCalledWith("my-master-key");
   });
 
@@ -68,16 +68,16 @@ describe("WC-003 VaultUnlockModal", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Restaurar backup" }));
+    await user.click(screen.getByRole("button", { name: "Restore backup" }));
     await user.type(
-      screen.getByLabelText("Caminho do arquivo de backup (.db)"),
+      screen.getByLabelText("Backup file path (.db)"),
       "/home/user/warden-backup.db",
     );
-    await user.click(screen.getByRole("button", { name: "Importar Cofre" }));
+    await user.click(screen.getByRole("button", { name: "Import Vault" }));
 
     expect(onImportBackup).toHaveBeenCalledWith("/home/user/warden-backup.db");
     expect(screen.getByRole("status")).toHaveTextContent(
-      /Backup restaurado com sucesso/i,
+      /Backup restored successfully/i,
     );
   });
 });

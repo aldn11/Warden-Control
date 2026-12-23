@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { MacroModal } from "./MacroModal";
@@ -149,5 +149,63 @@ describe("WC-010 Macro System", () => {
       screen.getByRole("button", { name: "Stop recording macro" }),
     );
     expect(onStopRecording).toHaveBeenCalledTimes(1);
+  });
+
+  it("records a keyboard shortcut via the Record button and supports Esc cancel and Clear", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    render(
+      <MacroModal
+        open={true}
+        editingMacro={null}
+        existingMacros={EXISTING_MACROS}
+        onSave={vi.fn().mockResolvedValue(undefined)}
+        onClose={onClose}
+      />,
+    );
+
+    const recordBtn = screen.getByRole("button", { name: "Record shortcut" });
+    await user.click(recordBtn);
+
+    expect(
+      screen.getByRole("button", { name: "Stop recording shortcut" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /Press a key combination/i,
+    );
+
+    // Pressing Escape cancels recording without closing the modal
+    fireEvent.keyDown(window, { key: "Escape", code: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: "Record shortcut" }),
+    ).toBeInTheDocument();
+
+    // Record a valid shortcut
+    await user.click(screen.getByRole("button", { name: "Record shortcut" }));
+    fireEvent.keyDown(window, {
+      key: "K",
+      code: "KeyK",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+
+    const shortcutInput = screen.getByLabelText("Keyboard Shortcut (optional)");
+    expect(shortcutInput).toHaveValue("Ctrl+Shift+K");
+
+    // Clear shortcut button works
+    await user.click(screen.getByRole("button", { name: "Clear shortcut" }));
+    expect(shortcutInput).toHaveValue("");
+
+    // Recording an invalid shortcut surfaces the validation message immediately
+    await user.click(screen.getByRole("button", { name: "Record shortcut" }));
+    fireEvent.keyDown(window, {
+      key: "m",
+      code: "KeyM",
+      ctrlKey: true,
+    });
+    expect(shortcutInput).toHaveValue("Ctrl+M");
+    expect(screen.getByRole("alert")).toHaveTextContent(/terminal\/TUI/i);
   });
 });

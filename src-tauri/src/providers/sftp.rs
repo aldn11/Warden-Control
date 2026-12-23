@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use russh::client;
@@ -233,6 +234,7 @@ impl SftpClient {
         &self,
         remote_path: &str,
         bytes: &[u8],
+        cancel_flag: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> AppResult<()>
     where
@@ -256,6 +258,9 @@ impl SftpClient {
         on_progress(0, total);
 
         for chunk in bytes.chunks(TRANSFER_CHUNK_SIZE) {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(AppError::Validation("Transfer cancelled".to_string()));
+            }
             remote_file.write_all(chunk).await.map_err(|e| {
                 AppError::Connection(format!("Upload failed for '{remote_path}': {e}"))
             })?;
@@ -275,6 +280,7 @@ impl SftpClient {
         &self,
         local_path: &Path,
         remote_path: &str,
+        cancel_flag: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> AppResult<()>
     where
@@ -313,6 +319,9 @@ impl SftpClient {
         on_progress(0, total);
 
         loop {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(AppError::Validation("Transfer cancelled".to_string()));
+            }
             let n = local_file.read(&mut buf).await?;
             if n == 0 {
                 break;
@@ -336,6 +345,7 @@ impl SftpClient {
         &self,
         remote_path: &str,
         local_path: &Path,
+        cancel_flag: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> AppResult<()>
     where
@@ -366,6 +376,11 @@ impl SftpClient {
         on_progress(0, total);
 
         loop {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                drop(local_file);
+                let _ = tokio::fs::remove_file(local_path).await;
+                return Err(AppError::Validation("Transfer cancelled".to_string()));
+            }
             let n = remote_file.read(&mut buf).await.map_err(|e| {
                 AppError::Connection(format!("Download failed for '{remote_path}': {e}"))
             })?;

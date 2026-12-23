@@ -3,6 +3,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useMemo, useRef } from "react";
+import { matchAppShortcut } from "../../lib/shortcuts";
 import { safeInvoke, safeListen } from "../../lib/tauri";
 import { toXtermTheme, type ThemeDefinition } from "../../themes/tokens";
 import { AiMirrorFormatter, type AiMirrorEventPayload } from "./aiMirroring";
@@ -21,6 +22,7 @@ interface XtermPaneProps {
   sessionId: string;
   active: boolean;
   theme: ThemeDefinition;
+  fontSize?: number;
   highlightEnabled?: boolean;
   highlightRules?: ReadonlyArray<HighlightRule>;
   matchesMacroShortcut?: (event: KeyboardEvent) => boolean;
@@ -31,6 +33,7 @@ export function XtermPane({
   sessionId,
   active,
   theme,
+  fontSize = 13,
   highlightEnabled = true,
   highlightRules = DEFAULT_HIGHLIGHT_RULES,
   matchesMacroShortcut,
@@ -60,7 +63,7 @@ export function XtermPane({
 
     const terminal = new Terminal({
       cursorBlink: true,
-      fontSize: 13,
+      fontSize,
       fontFamily:
         '"JetBrains Mono", "Fira Code", "Cascadia Code", monospace',
       theme: toXtermTheme(theme),
@@ -81,7 +84,7 @@ export function XtermPane({
       if (event.type !== "keydown") {
         return true;
       }
-      if (matchesMacroShortcutRef.current?.(event)) {
+      if (matchesMacroShortcutRef.current?.(event) || matchAppShortcut(event)) {
         return false;
       }
       if (!event.ctrlKey || !event.shiftKey) {
@@ -261,6 +264,26 @@ export function XtermPane({
       terminalRef.current.options.theme = toXtermTheme(theme);
     }
   }, [theme]);
+
+  useEffect(() => {
+    if (terminalRef.current && fitAddonRef.current) {
+      terminalRef.current.options.fontSize = fontSize;
+      if (active) {
+        try {
+          fitAddonRef.current.fit();
+          if (terminalRef.current.cols > 0 && terminalRef.current.rows > 0) {
+            void safeInvoke<void>("session_resize", {
+              sessionId,
+              cols: terminalRef.current.cols,
+              rows: terminalRef.current.rows,
+            });
+          }
+        } catch {
+          // Ignore fit errors in headless test environments
+        }
+      }
+    }
+  }, [fontSize, active, sessionId]);
 
   useEffect(() => {
     if (active && fitAddonRef.current && terminalRef.current) {
