@@ -1,10 +1,37 @@
 #!/usr/bin/env sh
 set -eu
 
-if [ -z "${WARDEN_MCP_URL:-}" ] || [ -z "${WARDEN_MCP_TOKEN:-}" ]; then
-  echo "warden-ai must be run inside a Warden Control Embedded Local Shell." >&2
-  exit 1
-fi
+require_embedded_env() {
+  if [ -z "${WARDEN_MCP_URL:-}" ] || [ -z "${WARDEN_MCP_TOKEN:-}" ]; then
+    echo "warden-ai must be run inside a Warden Control Embedded Local Shell." >&2
+    exit 1
+  fi
+}
+
+install_warden_skill() {
+  home_dir="${HOME:-}"
+  if [ -z "$home_dir" ]; then
+    echo "HOME environment variable is not set; cannot install /warden skill." >&2
+    exit 1
+  fi
+  script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+  skill_src="${script_dir}/warden-skill.md"
+  if [ ! -r "$skill_src" ]; then
+    echo "Bundled /warden skill template not found at: $skill_src" >&2
+    exit 1
+  fi
+  for rel in \
+    ".agents/skills/warden/SKILL.md" \
+    ".claude/skills/warden/SKILL.md" \
+    ".codex/skills/warden/SKILL.md" \
+    ".gemini/antigravity-cli/skills/warden/SKILL.md"
+  do
+    target="${home_dir}/${rel}"
+    mkdir -p "$(dirname "$target")"
+    cp "$skill_src" "$target"
+    printf 'Installed /warden skill: %s\n' "$target"
+  done
+}
 
 format_mcp_output() {
   resp="$1"
@@ -104,12 +131,15 @@ run_mcp_stdio() {
 cmd="${1:-context}"
 case "$cmd" in
   context|status)
+    require_embedded_env
     call_mcp "get_warden_context" "{}"
     ;;
   sessions)
+    require_embedded_env
     call_mcp "list_active_sessions" "{}"
     ;;
   call)
+    require_embedded_env
     shift || true
     if [ $# -lt 1 ]; then
       echo "Usage: warden-ai call <tool_name> [json_arguments]" >&2
@@ -118,9 +148,11 @@ case "$cmd" in
     call_mcp "$1" "${2:-}"
     ;;
   mcp-stdio)
+    require_embedded_env
     run_mcp_stdio
     ;;
   codex)
+    require_embedded_env
     shift || true
     if ! command -v codex >/dev/null 2>&1; then
       echo "codex CLI not found in PATH." >&2
@@ -134,6 +166,7 @@ case "$cmd" in
       "$@"
     ;;
   mcp-config)
+    require_embedded_env
     fmt="${2:-stdio}"
     case "$fmt" in
       codex|toml)
@@ -174,6 +207,9 @@ EOF
         ;;
     esac
     ;;
+  install-skill)
+    install_warden_skill
+    ;;
   help|-h|--help)
     cat <<'EOF'
 warden-ai — Warden Control Embedded Local Shell helper
@@ -185,6 +221,7 @@ Commands:
   warden-ai mcp-stdio              Run a stdio MCP bridge forwarding JSON-RPC to the active Warden MCP server
   warden-ai codex [args...]        Launch Codex CLI with the Warden Control MCP server pre-attached
   warden-ai mcp-config [codex|stdio|http]  Print MCP configuration snippets for external AI CLIs
+  warden-ai install-skill          Install the default /warden Agent Skill into standard AI CLI skill directories
 EOF
     ;;
   *)

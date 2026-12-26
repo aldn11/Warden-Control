@@ -130,4 +130,41 @@ describe("WC-004 CredentialsModal", () => {
     expect(onUpdate).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent(/PEM private key/i);
   });
+
+  it("creates an SSH Agent credential without requiring a password or passphrase", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue({});
+
+    render(
+      <CredentialsModal
+        open={true}
+        credentials={[]}
+        onCreate={onCreate}
+        onUpdate={vi.fn()}
+        onDelete={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("Alias"), "Bastion Agent");
+    await user.type(screen.getByLabelText("Username"), "ops");
+    await user.selectOptions(
+      screen.getByLabelText("Authentication"),
+      "ssh_agent",
+    );
+    expect(screen.queryByLabelText(/Passphrase/i)).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Add Credential" }),
+    );
+
+    expect(onCreate).toHaveBeenCalledWith({
+      label: "Bastion Agent",
+      username: "ops",
+      authKind: "ssh_agent",
+      password: undefined,
+      keyPath: undefined,
+      privateKeyPem: undefined,
+      passphrase: undefined,
+    });
+  });
 });

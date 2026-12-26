@@ -228,3 +228,10 @@ pub fn mcp_get_status(mcp: State<'_, McpServerState>) -> AppResult<McpServerStat
             endpoint: String::new(),
         }))
 }
+
+#[tauri::command]
+pub async fn mcp_install_warden_skill() -> AppResult<Vec<String>> {
+    tokio::task::spawn_blocking(crate::mcp::install_warden_skill)
+        .await
+        .map_err(|e| AppError::Internal(format!("Skill installation task failed: {e}")))?
+}

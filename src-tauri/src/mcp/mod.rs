@@ -1039,6 +1039,42 @@ impl Drop for McpServer {
 }
 
 const WARDEN_AI_HELPER_SCRIPT: &str = include_str!("../../scripts/warden-ai.sh");
+pub const WARDEN_SKILL_MD: &str = include_str!("../../scripts/warden-skill.md");
+
+const WARDEN_SKILL_RELATIVE_PATHS: &[&str] = &[
+    ".agents/skills/warden/SKILL.md",
+    ".claude/skills/warden/SKILL.md",
+    ".codex/skills/warden/SKILL.md",
+    ".gemini/antigravity-cli/skills/warden/SKILL.md",
+];
+
+/// Installs or updates the default `/warden` Agent Skill (`SKILL.md`) into standard
+/// AI CLI skill directories under `home_dir`.
+pub fn install_warden_skill_to_home(home_dir: &std::path::Path) -> AppResult<Vec<String>> {
+    let mut installed = Vec::with_capacity(WARDEN_SKILL_RELATIVE_PATHS.len());
+    for rel in WARDEN_SKILL_RELATIVE_PATHS {
+        let target = home_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let needs_write = match std::fs::read_to_string(&target) {
+            Ok(existing) => existing != WARDEN_SKILL_MD,
+            Err(_) => true,
+        };
+        if needs_write {
+            std::fs::write(&target, WARDEN_SKILL_MD)?;
+        }
+        installed.push(target.display().to_string());
+    }
+    Ok(installed)
+}
+
+/// Installs the default `/warden` Agent Skill into the current user's `$HOME` skill directories.
+pub fn install_warden_skill() -> AppResult<Vec<String>> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| AppError::Internal("Could not determine home directory".to_string()))?;
+    install_warden_skill_to_home(&home)
+}
 
 fn create_embedded_helper_bin_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -1067,6 +1103,16 @@ fn create_embedded_helper_bin_dir() -> Option<PathBuf> {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+    }
+    let skill_path = bin_dir.join("warden-skill.md");
+    if std::fs::write(&skill_path, WARDEN_SKILL_MD).is_err() {
+        let _ = std::fs::remove_dir_all(&bin_dir);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&skill_path, std::fs::Permissions::from_mode(0o600));
     }
     Some(bin_dir)
 }
@@ -2510,5 +2556,67 @@ mod tests {
             WARDEN_AI_HELPER_SCRIPT.contains("-K \"$hdr_file\""),
             "warden-ai helper must pass Authorization header via 0600 curl config file (-K)"
         );
+    }
+
+    #[test]
+    fn install_warden_skill_writes_to_all_standard_cli_skill_dirs() {
+        assert!(
+            WARDEN_SKILL_MD.contains("\"session_id\""),
+            "warden-skill.md must document snake_case session_id matching MCP tool schemas"
+        );
+        assert!(
+            !WARDEN_SKILL_MD.contains("\"sessionId\""),
+            "warden-skill.md must not use camelCase sessionId in MCP tool examples"
+        );
+
+        let temp_home = std::env::temp_dir().join(format!(
+            "warden-skill-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let paths = install_warden_skill_to_home(&temp_home).expect("install skill");
+        assert_eq!(paths.len(), 4);
+
+        for rel in WARDEN_SKILL_RELATIVE_PATHS {
+            let full = temp_home.join(rel);
+            assert!(full.exists(), "expected skill file at {}", full.display());
+            let contents = std::fs::read_to_string(&full).expect("read skill file");
+            assert_eq!(contents, WARDEN_SKILL_MD);
+            assert!(contents.starts_with("---\nname: warden\n"));
+            assert!(contents.contains("warden-ai context"));
+            assert!(contents.contains("warden-ai call"));
+        }
+
+        // Idempotent re-install
+        let paths_again = install_warden_skill_to_home(&temp_home).expect("re-install skill");
+        assert_eq!(paths_again, paths);
+
+        let _ = std::fs::remove_dir_all(&temp_home);
+
+        // Verify `warden-ai install-skill` from the embedded helper bin dir installs identical files
+        let bin_dir = create_embedded_helper_bin_dir().expect("create helper bin dir");
+        let cli_home = std::env::temp_dir().join(format!(
+            "warden-skill-cli-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let output = std::process::Command::new(bin_dir.join("warden-ai"))
+            .arg("install-skill")
+            .env("HOME", &cli_home)
+            .output()
+            .expect("run warden-ai install-skill");
+        assert!(
+            output.status.success(),
+            "warden-ai install-skill failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for rel in WARDEN_SKILL_RELATIVE_PATHS {
+            let full = cli_home.join(rel);
+            let contents = std::fs::read_to_string(&full).expect("read cli-installed skill");
+            assert_eq!(contents, WARDEN_SKILL_MD);
+        }
+
+        let _ = std::fs::remove_dir_all(&cli_home);
+        let _ = std::fs::remove_dir_all(&bin_dir);
     }
 }

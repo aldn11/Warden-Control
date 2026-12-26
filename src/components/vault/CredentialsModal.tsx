@@ -1,9 +1,13 @@
-import { KeyRound, Pencil, Plus, Trash2, Users, X } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
-import type {
-  CredentialAuthKind,
-  CredentialInput,
-  CredentialSummary,
+import { KeyRound, Pencil, Plus, Trash2, Upload, Users, X } from "lucide-react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { safeInvoke } from "../../lib/tauri";
+import { useModalDialog } from "../../lib/useModalDialog";
+import {
+  CREDENTIAL_AUTH_LABELS,
+  type CredentialAuthKind,
+  type CredentialInput,
+  type CredentialSummary,
+  type LocalSshKeyInfo,
 } from "./types";
 
 interface CredentialsModalProps {
@@ -14,12 +18,6 @@ interface CredentialsModalProps {
   onDelete: (id: string) => Promise<void>;
   onClose: () => void;
 }
-
-const AUTH_LABELS: Record<CredentialAuthKind, string> = {
-  password: "Password",
-  local_key_path: "Local SSH Key",
-  imported_key: "Imported Private Key",
-};
 
 export function CredentialsModal({
   open,
@@ -38,28 +36,55 @@ export function CredentialsModal({
   const [privateKeyPem, setPrivateKeyPem] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [removePassphrase, setRemovePassphrase] = useState(false);
+  const [localKeys, setLocalKeys] = useState<LocalSshKeyInfo[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
+  const labelInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const editingCredential = editingId
     ? (credentials.find((c) => c.id === editingId) ?? null)
     : null;
   const keepingSameAuthKind = editingCredential?.authKind === authKind;
 
+  useModalDialog({
+    open,
+    onEscape: onClose,
+    initialFocusRef: labelInputRef,
+  });
+
   useEffect(() => {
     if (!open) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
+    let active = true;
+    void safeInvoke<LocalSshKeyInfo[]>("ssh_list_local_keys")
+      .then((keys) => {
+        if (active && keys) {
+          setLocalKeys(keys);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: user can still type a custom key path
+      });
+    return () => {
+      active = false;
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;
   }
+
+  const handleLoadKeyFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setPrivateKeyPem(text);
+      setFormError(null);
+    } catch {
+      setFormError("Failed to read private key file.");
+    }
+  };
 
   const resetForm = () => {
     setEditingId(null);
@@ -114,7 +139,7 @@ export function CredentialsModal({
     }
 
     const resolvedPassphrase =
-      authKind === "password"
+      authKind === "password" || authKind === "ssh_agent"
         ? undefined
         : removePassphrase
           ? ""
@@ -235,7 +260,7 @@ export function CredentialsModal({
                         className="truncate text-[11px]"
                         style={{ color: "var(--wc-fg-muted)" }}
                       >
-                        {cred.username} • {AUTH_LABELS[cred.authKind]}
+                        {cred.username} • {CREDENTIAL_AUTH_LABELS[cred.authKind]}
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
@@ -285,6 +310,7 @@ export function CredentialsModal({
                 Alias
               </label>
               <input
+                ref={labelInputRef}
                 id="cred-label"
                 type="text"
                 value={label}
@@ -338,8 +364,24 @@ export function CredentialsModal({
                 <option value="password">Password</option>
                 <option value="local_key_path">Local SSH Key (~/.ssh/...)</option>
                 <option value="imported_key">Import Private Key (Vault)</option>
+                <option value="ssh_agent">SSH Agent (SSH_AUTH_SOCK)</option>
               </select>
             </div>
+
+            {authKind === "ssh_agent" && (
+              <p
+                className="rounded border px-2 py-1.5 text-[11px]"
+                style={{
+                  backgroundColor: "var(--wc-bg-elevated)",
+                  borderColor: "var(--wc-border)",
+                  color: "var(--wc-fg-muted)",
+                }}
+              >
+                Authenticates using keys loaded in your running{" "}
+                <code className="font-mono">ssh-agent</code> (
+                <code className="font-mono">SSH_AUTH_SOCK</code>).
+              </p>
+            )}
 
             {authKind === "password" && (
               <div>
@@ -362,7 +404,7 @@ export function CredentialsModal({
             )}
 
             {authKind === "local_key_path" && (
-              <div>
+              <div className="space-y-1.5">
                 <label htmlFor="cred-key-path" className="mb-1 block text-[11px]">
                   SSH Key Path
                 </label>
@@ -378,15 +420,68 @@ export function CredentialsModal({
                     color: "var(--wc-fg)",
                   }}
                 />
+                {localKeys.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span
+                      className="text-[10px]"
+                      style={{ color: "var(--wc-fg-muted)" }}
+                    >
+                      Found in ~/.ssh:
+                    </span>
+                    {localKeys.map((k) => (
+                      <button
+                        key={k.path}
+                        type="button"
+                        onClick={() => setKeyPath(k.path)}
+                        className="rounded border px-1.5 py-0.5 font-mono-terminal text-[10px] hover:opacity-85"
+                        style={{
+                          backgroundColor:
+                            keyPath === k.path
+                              ? "var(--wc-bg-surface)"
+                              : "var(--wc-bg-elevated)",
+                          borderColor:
+                            keyPath === k.path
+                              ? "var(--wc-accent)"
+                              : "var(--wc-border)",
+                          color: "var(--wc-fg)",
+                        }}
+                      >
+                        {k.filename}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
             {authKind === "imported_key" && (
-              <div>
-                <label htmlFor="cred-key-pem" className="mb-1 block text-[11px]">
-                  PEM Private Key{" "}
-                  {keepingSameAuthKind ? "(leave blank to keep)" : ""}
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="cred-key-pem" className="block text-[11px]">
+                    PEM Private Key{" "}
+                    {keepingSameAuthKind ? "(leave blank to keep)" : ""}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:opacity-85"
+                    style={{
+                      backgroundColor: "var(--wc-bg-surface)",
+                      borderColor: "var(--wc-border)",
+                      color: "var(--wc-fg)",
+                    }}
+                  >
+                    <Upload className="h-2.5 w-2.5" />
+                    <span>Load file</span>
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    aria-label="Load private key file"
+                    className="hidden"
+                    onChange={(e) => void handleLoadKeyFile(e)}
+                  />
+                </div>
                 <textarea
                   id="cred-key-pem"
                   rows={3}
@@ -403,7 +498,7 @@ export function CredentialsModal({
               </div>
             )}
 
-            {authKind !== "password" && (
+            {(authKind === "local_key_path" || authKind === "imported_key") && (
               <div className="space-y-1.5">
                 <label
                   htmlFor="cred-passphrase"

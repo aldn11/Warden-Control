@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,6 +8,7 @@ use std::time::Duration;
 use russh::client;
 use russh::keys::{decode_secret_key, load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::ChannelMsg;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::error::{AppError, AppResult};
@@ -475,12 +478,17 @@ async fn authenticate(
             .map_err(|e| {
                 AppError::Internal(format!("Falha na tarefa de leitura de chave SSH: {e}"))
             })??;
-            let hash_alg = handle
+            let rsa_hash = handle
                 .best_supported_rsa_hash()
                 .await
                 .ok()
                 .flatten()
                 .flatten();
+            let hash_alg = if key.algorithm().is_rsa() {
+                rsa_hash
+            } else {
+                None
+            };
             handle
                 .authenticate_publickey(
                     &username,
@@ -488,32 +496,33 @@ async fn authenticate(
                 )
                 .await
                 .map_err(|e| {
-                    AppError::Connection(format!("Erro na autenticação por chave local: {e}"))
+                    AppError::Connection(format!("Local SSH key authentication error: {e}"))
                 })?
         }
         CredentialAuthKind::ImportedKey => {
             let pem = credential.private_key_pem.ok_or_else(|| {
-                AppError::Validation("Chave privada importada ausente no Cofre".to_string())
+                AppError::Validation("Imported private key is missing from Vault".to_string())
             })?;
             let passphrase = credential.passphrase;
             let key = tokio::task::spawn_blocking(move || {
                 let pass_ref = passphrase.as_deref().map(String::as_str);
                 decode_secret_key(pem.as_str(), pass_ref).map_err(|e| {
-                    AppError::Connection(format!("Falha ao decodificar chave importada: {e}"))
+                    AppError::Connection(format!("Failed to decode imported private key: {e}"))
                 })
             })
             .await
-            .map_err(|e| {
-                AppError::Internal(format!(
-                    "Falha na tarefa de decodificação de chave SSH: {e}"
-                ))
-            })??;
-            let hash_alg = handle
+            .map_err(|e| AppError::Internal(format!("SSH key decode task failed: {e}")))??;
+            let rsa_hash = handle
                 .best_supported_rsa_hash()
                 .await
                 .ok()
                 .flatten()
                 .flatten();
+            let hash_alg = if key.algorithm().is_rsa() {
+                rsa_hash
+            } else {
+                None
+            };
             handle
                 .authenticate_publickey(
                     &username,
@@ -521,8 +530,59 @@ async fn authenticate(
                 )
                 .await
                 .map_err(|e| {
-                    AppError::Connection(format!("Erro na autenticação por chave importada: {e}"))
+                    AppError::Connection(format!("Imported SSH key authentication error: {e}"))
                 })?
+        }
+        CredentialAuthKind::SshAgent => {
+            let mut agent = russh::keys::agent::client::AgentClient::connect_env()
+                .await
+                .map_err(|e| {
+                    AppError::Connection(format!(
+                        "Failed to connect to SSH agent (check SSH_AUTH_SOCK): {e}"
+                    ))
+                })?;
+            let identities = agent.request_identities().await.map_err(|e| {
+                AppError::Connection(format!("Failed to list keys from SSH agent: {e}"))
+            })?;
+            if identities.is_empty() {
+                return Err(AppError::Connection(
+                    "SSH agent has no loaded identities (run `ssh-add` to add a key)".to_string(),
+                ));
+            }
+            let rsa_hash = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let mut last_result = None;
+            for pubkey in identities {
+                let hash_alg = if pubkey.algorithm().is_rsa() {
+                    rsa_hash
+                } else {
+                    None
+                };
+                match handle
+                    .authenticate_publickey_with(&username, pubkey, hash_alg, &mut agent)
+                    .await
+                {
+                    Ok(res) if res.success() => {
+                        last_result = Some(res);
+                        break;
+                    }
+                    Ok(res) => {
+                        last_result = Some(res);
+                    }
+                    Err(e) => {
+                        tracing::debug!("SSH agent key attempt failed: {e}");
+                    }
+                }
+            }
+            last_result.ok_or_else(|| {
+                AppError::Connection(
+                    "SSH authentication rejected for all keys in SSH agent".to_string(),
+                )
+            })?
         }
     };
 
@@ -532,6 +592,67 @@ async fn authenticate(
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSshKeyInfo {
+    pub path: String,
+    pub filename: String,
+    pub has_pub_key: bool,
+}
+
+fn looks_like_private_key_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 64];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    let prefix = String::from_utf8_lossy(&header[..n]);
+    prefix.trim_start().starts_with("-----BEGIN ") && prefix.contains("PRIVATE KEY-----")
+}
+
+pub fn discover_local_ssh_keys_in(ssh_dir: &Path) -> Vec<LocalSshKeyInfo> {
+    let Ok(entries) = std::fs::read_dir(ssh_dir) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if filename.ends_with(".pub")
+            || filename.starts_with("known_hosts")
+            || filename == "config"
+            || filename.starts_with("authorized_keys")
+        {
+            continue;
+        }
+        if !looks_like_private_key_file(&path) {
+            continue;
+        }
+        let has_pub_key = ssh_dir.join(format!("{filename}.pub")).is_file();
+        keys.push(LocalSshKeyInfo {
+            path: format!("~/.ssh/{filename}"),
+            filename: filename.to_string(),
+            has_pub_key,
+        });
+    }
+    keys.sort_by(|a, b| a.filename.cmp(&b.filename));
+    keys
+}
+
+pub fn discover_local_ssh_keys() -> Vec<LocalSshKeyInfo> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    discover_local_ssh_keys_in(&home.join(".ssh"))
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -575,5 +696,39 @@ mod tests {
         let expanded = expand_tilde("~/.ssh/id_ed25519");
         assert!(expanded.ends_with(".ssh/id_ed25519"));
         assert!(!expanded.to_string_lossy().starts_with("~/"));
+    }
+
+    #[test]
+    fn discovers_private_keys_in_ssh_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "warden-ssh-discover-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("id_ed25519"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .expect("write key");
+        std::fs::write(dir.join("id_ed25519.pub"), "ssh-ed25519 AAAA...").expect("write pub");
+        std::fs::write(
+            dir.join("prod_rsa"),
+            "-----BEGIN RSA PRIVATE KEY-----\nxyz\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .expect("write rsa");
+        std::fs::write(dir.join("known_hosts"), "example.com ssh-ed25519 AAAA")
+            .expect("write known_hosts");
+        std::fs::write(dir.join("config"), "Host *\n  User admin\n").expect("write config");
+
+        let found = discover_local_ssh_keys_in(&dir);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].filename, "id_ed25519");
+        assert_eq!(found[0].path, "~/.ssh/id_ed25519");
+        assert!(found[0].has_pub_key);
+        assert_eq!(found[1].filename, "prod_rsa");
+        assert!(!found[1].has_pub_key);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

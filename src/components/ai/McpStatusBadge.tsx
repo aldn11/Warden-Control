@@ -1,5 +1,6 @@
-import { Check, Copy, Cpu, Terminal } from "lucide-react";
+import { Check, Copy, Cpu, Sparkles, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { safeInvoke } from "../../lib/tauri";
 import { useModalDialog } from "../../lib/useModalDialog";
 import type { McpServerStatus } from "./useMcpStatus";
 
@@ -21,6 +22,8 @@ export function McpStatusBadge({
 }: McpStatusBadgeProps) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [skillInstalled, setSkillInstalled] = useState(false);
+  const [skillError, setSkillError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const firstActionRef = useRef<HTMLButtonElement | null>(null);
 
@@ -49,6 +52,19 @@ export function McpStatusBadge({
       void navigator.clipboard.writeText(AI_CONTEXT_PROMPT);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  const handleInstallSkill = async () => {
+    setSkillError(null);
+    try {
+      await safeInvoke<string[]>("mcp_install_warden_skill");
+      setSkillInstalled(true);
+      window.setTimeout(() => setSkillInstalled(false), 2400);
+    } catch (err) {
+      setSkillError(
+        err instanceof Error ? err.message : "Failed to install /warden skill.",
+      );
     }
   };
 
@@ -130,14 +146,45 @@ export function McpStatusBadge({
               )}
               <span>{copied ? "Copied!" : "Copy AI Prompt"}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => void handleInstallSkill()}
+              className="flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium"
+              style={{
+                backgroundColor: "var(--wc-bg-surface)",
+                borderColor: "var(--wc-border)",
+                color: "var(--wc-fg)",
+              }}
+            >
+              {skillInstalled ? (
+                <Check
+                  className="h-3 w-3"
+                  style={{ color: "var(--wc-success)" }}
+                />
+              ) : (
+                <Sparkles
+                  className="h-3 w-3"
+                  style={{ color: "var(--wc-accent)" }}
+                />
+              )}
+              <span>
+                {skillInstalled ? "/warden Installed!" : "Install /warden Skill"}
+              </span>
+            </button>
           </div>
+          {skillError && (
+            <p className="text-[10px]" style={{ color: "var(--wc-error)" }}>
+              {skillError}
+            </p>
+          )}
           <p className="text-[10px]" style={{ color: "var(--wc-fg-muted)" }}>
-            To use Codex with Warden MCP tools, run{" "}
+            Use <code className="font-mono">/warden &lt;task&gt;</code> in{" "}
+            <code className="font-mono">agy</code>, Claude Code, Codex, or
+            Gemini CLI (auto-installed, or run{" "}
+            <code className="font-mono">warden-ai install-skill</code>). For
+            direct MCP in Codex, run{" "}
             <code className="font-mono">warden-ai codex</code> inside this
-            Embedded Local Shell (or add{" "}
-            <code className="font-mono">warden-ai mcp-config codex</code> to{" "}
-            <code className="font-mono">~/.codex/config.toml</code>) and set the
-            SSH tab&apos;s AI policy to{" "}
+            Embedded Local Shell and set the SSH tab&apos;s AI policy to{" "}
             <code className="font-mono">READ_ONLY</code> or{" "}
             <code className="font-mono">READ_WRITE_GATED</code>.
           </p>

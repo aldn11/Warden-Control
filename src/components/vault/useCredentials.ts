@@ -47,7 +47,9 @@ export function useCredentials(vaultUnlocked: boolean) {
               input.authKind === "local_key_path"
                 ? (input.keyPath ?? null)
                 : null,
-            hasSecret: input.authKind !== "local_key_path",
+            hasSecret:
+              input.authKind === "password" ||
+              input.authKind === "imported_key",
             hasPassphrase: Boolean(input.passphrase),
             createdAt: now,
             updatedAt: now,
@@ -86,7 +88,9 @@ export function useCredentials(vaultUnlocked: boolean) {
                       input.authKind === "local_key_path"
                         ? (input.keyPath ?? null)
                         : null,
-                    hasSecret: input.authKind !== "local_key_path",
+                    hasSecret:
+                      input.authKind === "password" ||
+                      input.authKind === "imported_key",
                     hasPassphrase:
                       input.passphrase !== undefined
                         ? Boolean(input.passphrase)

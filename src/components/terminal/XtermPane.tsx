@@ -3,7 +3,11 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useMemo, useRef } from "react";
-import { matchAppShortcut } from "../../lib/shortcuts";
+import {
+  isShiftEnterNewline,
+  matchAppShortcut,
+  TERMINAL_SHIFT_ENTER_SEQUENCE,
+} from "../../lib/shortcuts";
 import { safeInvoke, safeListen } from "../../lib/tauri";
 import { toXtermTheme, type ThemeDefinition } from "../../themes/tokens";
 import { AiMirrorFormatter, type AiMirrorEventPayload } from "./aiMirroring";
@@ -79,8 +83,19 @@ export function XtermPane({
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
 
-    // Wayland clipboard shortcuts (Ctrl+Shift+C / Ctrl+Shift+V) + macro shortcut guard
+    // Wayland clipboard shortcuts (Ctrl+Shift+C / Ctrl+Shift+V), Shift+Enter newline, + macro shortcut guard
     terminal.attachCustomKeyEventHandler((event) => {
+      if (isShiftEnterNewline(event)) {
+        event.preventDefault();
+        if (event.type === "keydown") {
+          onUserInputRef.current?.(TERMINAL_SHIFT_ENTER_SEQUENCE);
+          void safeInvoke<void>("session_write_input", {
+            sessionId,
+            data: TERMINAL_SHIFT_ENTER_SEQUENCE,
+          });
+        }
+        return false;
+      }
       if (event.type !== "keydown") {
         return true;
       }

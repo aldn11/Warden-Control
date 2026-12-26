@@ -5,6 +5,7 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
+use crate::providers::ssh::{discover_local_ssh_keys, LocalSshKeyInfo};
 use crate::providers::{protocol_catalog, ProtocolMetadata};
 use crate::vault::bookmarks::{BookmarkInput, SessionBookmark};
 use crate::vault::credentials::{CredentialInput, CredentialSummary};
@@ -134,6 +135,13 @@ pub fn credentials_delete(state: State<'_, VaultState>, id: String) -> AppResult
         .lock()
         .map_err(|_| AppError::Internal("Failed to access Vault state".to_string()))?;
     guard.delete_credential(&id)
+}
+
+#[tauri::command]
+pub async fn ssh_list_local_keys() -> AppResult<Vec<LocalSshKeyInfo>> {
+    tokio::task::spawn_blocking(discover_local_ssh_keys)
+        .await
+        .map_err(|e| AppError::Internal(format!("SSH key discovery task failed: {e}")))
 }
 
 #[tauri::command]

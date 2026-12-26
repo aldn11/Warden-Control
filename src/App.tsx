@@ -466,6 +466,7 @@ export function App() {
         editingBookmark={editingBookmark}
         protocols={bookmarksStore.protocols}
         credentials={credentialsStore.credentials}
+        onCreateCredential={credentialsStore.createCredential}
         onSave={handleSaveBookmark}
         onClose={() => setBookmarkModalOpen(false)}
       />

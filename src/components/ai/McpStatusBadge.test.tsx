@@ -31,4 +31,23 @@ describe("McpStatusBadge", () => {
     ).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
   });
+
+  it("exposes Install /warden Skill button in the helper popover", async () => {
+    const user = userEvent.setup();
+    render(
+      <McpStatusBadge
+        status={{ running: true, endpoint: "http://127.0.0.1:4242/mcp" }}
+      />,
+    );
+
+    await user.click(screen.getByTestId("mcp-status-badge"));
+    const installBtn = screen.getByRole("button", {
+      name: /Install \/warden Skill/i,
+    });
+    await user.click(installBtn);
+
+    expect(
+      await screen.findByRole("button", { name: /\/warden Installed!/i }),
+    ).toBeInTheDocument();
+  });
 });

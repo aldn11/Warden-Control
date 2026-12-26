@@ -152,6 +152,11 @@ pub fn run() {
                     tracing::error!("Failed to start Internal MCP Server: {err}");
                 }
             }
+            tauri::async_runtime::spawn_blocking(|| {
+                if let Err(err) = crate::mcp::install_warden_skill() {
+                    tracing::warn!("Failed to auto-install default /warden skill: {err}");
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -169,6 +174,7 @@ pub fn run() {
             commands::vault::credentials_create,
             commands::vault::credentials_update,
             commands::vault::credentials_delete,
+            commands::vault::ssh_list_local_keys,
             commands::vault::protocols_list,
             commands::vault::bookmarks_list,
             commands::vault::bookmarks_create,
@@ -185,6 +191,7 @@ pub fn run() {
             commands::sessions::session_set_ai_scope,
             commands::sessions::telemetry_get_snapshot,
             commands::sessions::mcp_get_status,
+            commands::sessions::mcp_install_warden_skill,
             commands::sftp::sftp_status,
             commands::sftp::sftp_list_dir,
             commands::sftp::sftp_read_file,

@@ -15,6 +15,7 @@ pub enum CredentialAuthKind {
     Password,
     LocalKeyPath,
     ImportedKey,
+    SshAgent,
 }
 
 impl CredentialAuthKind {
@@ -23,6 +24,7 @@ impl CredentialAuthKind {
             Self::Password => "password",
             Self::LocalKeyPath => "local_key_path",
             Self::ImportedKey => "imported_key",
+            Self::SshAgent => "ssh_agent",
         }
     }
 
@@ -31,8 +33,9 @@ impl CredentialAuthKind {
             "password" => Ok(Self::Password),
             "local_key_path" => Ok(Self::LocalKeyPath),
             "imported_key" => Ok(Self::ImportedKey),
+            "ssh_agent" => Ok(Self::SshAgent),
             other => Err(AppError::Storage(format!(
-                "Tipo de autenticação desconhecido no cofre: {other}"
+                "Unknown authentication type in vault: {other}"
             ))),
         }
     }
@@ -181,11 +184,19 @@ impl VaultService {
                 let pem = input.private_key_pem.unwrap_or_default();
                 (Some(self.encrypt_field(pem.as_bytes())?), None)
             }
+            CredentialAuthKind::SshAgent => (None, None),
         };
 
-        let encrypted_passphrase = match input.passphrase.filter(|p| !p.is_empty()) {
-            Some(pass) => Some(self.encrypt_field(pass.as_bytes())?),
-            None => None,
+        let encrypted_passphrase = if matches!(
+            input.auth_kind,
+            CredentialAuthKind::Password | CredentialAuthKind::SshAgent
+        ) {
+            None
+        } else {
+            match input.passphrase.filter(|p| !p.is_empty()) {
+                Some(pass) => Some(self.encrypt_field(pass.as_bytes())?),
+                None => None,
+            }
         };
 
         let conn = self.open_connection()?;
@@ -300,15 +311,25 @@ impl VaultService {
                 };
                 (next, None)
             }
+            CredentialAuthKind::SshAgent => (None, None),
         };
 
-        let encrypted_passphrase = if input.auth_kind == CredentialAuthKind::Password {
+        let encrypted_passphrase = if matches!(
+            input.auth_kind,
+            CredentialAuthKind::Password | CredentialAuthKind::SshAgent
+        ) {
             None
         } else {
             match input.passphrase {
                 Some(pass) if !pass.is_empty() => Some(self.encrypt_field(pass.as_bytes())?),
                 Some(_) => None,
-                None if prev_auth_kind == CredentialAuthKind::Password => None,
+                None if matches!(
+                    prev_auth_kind,
+                    CredentialAuthKind::Password | CredentialAuthKind::SshAgent
+                ) =>
+                {
+                    None
+                }
                 None => prev_passphrase,
             }
         };
@@ -415,7 +436,7 @@ impl VaultService {
         let (password, private_key_pem) = match auth_kind {
             CredentialAuthKind::Password => (decrypted_secret, None),
             CredentialAuthKind::ImportedKey => (None, decrypted_secret),
-            CredentialAuthKind::LocalKeyPath => (None, None),
+            CredentialAuthKind::LocalKeyPath | CredentialAuthKind::SshAgent => (None, None),
         };
 
         Ok(ResolvedCredentialSecret {
@@ -463,10 +484,11 @@ fn validate_credential_input(input: &CredentialInput, is_create: bool) -> AppRes
                     .is_none_or(|p| p.trim().is_empty())
             {
                 return Err(AppError::Validation(
-                    "O conteúdo da chave privada é obrigatório para importação".to_string(),
+                    "Private key PEM contents are required for import".to_string(),
                 ));
             }
         }
+        CredentialAuthKind::SshAgent => {}
     }
     Ok(())
 }
@@ -653,6 +675,178 @@ mod tests {
             Some(pem)
         );
         assert!(resolved.passphrase.is_none());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ssh_agent_credential_requires_no_secret_or_key_path() {
+        let (vault, path) = unlocked_test_vault("ssh-agent");
+
+        let created = vault
+            .create_credential(CredentialInput {
+                label: "Agent Deploy".to_string(),
+                username: "deploy".to_string(),
+                auth_kind: CredentialAuthKind::SshAgent,
+                password: None,
+                key_path: None,
+                private_key_pem: None,
+                passphrase: None,
+            })
+            .expect("create ssh agent credential");
+
+        assert_eq!(created.auth_kind, CredentialAuthKind::SshAgent);
+        assert!(!created.has_secret);
+        assert!(!created.has_passphrase);
+        assert!(created.key_path.is_none());
+
+        let resolved = vault
+            .resolve_credential_secret(&created.id)
+            .expect("resolve ssh agent credential");
+        assert_eq!(resolved.auth_kind, CredentialAuthKind::SshAgent);
+        assert_eq!(resolved.username, "deploy");
+        assert!(resolved.password.is_none());
+        assert!(resolved.private_key_pem.is_none());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn update_credential_handles_ssh_agent_variant_transitions() {
+        let (vault, path) = unlocked_test_vault("ssh-agent-transitions");
+
+        // 1. Start with Password -> switch to SshAgent: must clear encrypted_secret
+        let created = vault
+            .create_credential(CredentialInput {
+                label: "Edge Host".to_string(),
+                username: "ops".to_string(),
+                auth_kind: CredentialAuthKind::Password,
+                password: Some(Zeroizing::new("initial-secret".to_string())),
+                key_path: None,
+                private_key_pem: None,
+                passphrase: None,
+            })
+            .expect("create password credential");
+        assert!(created.has_secret);
+
+        let as_agent = vault
+            .update_credential(
+                &created.id,
+                CredentialInput {
+                    label: "Edge Host".to_string(),
+                    username: "ops".to_string(),
+                    auth_kind: CredentialAuthKind::SshAgent,
+                    password: None,
+                    key_path: Some("~/.ssh/ignored".to_string()),
+                    private_key_pem: None,
+                    passphrase: Some(Zeroizing::new("ignored-passphrase".to_string())),
+                },
+            )
+            .expect("switch password -> ssh_agent");
+        assert_eq!(as_agent.auth_kind, CredentialAuthKind::SshAgent);
+        assert!(!as_agent.has_secret);
+        assert!(!as_agent.has_passphrase);
+        assert!(as_agent.key_path.is_none());
+
+        let resolved = vault
+            .resolve_credential_secret(&created.id)
+            .expect("resolve after password -> ssh_agent");
+        assert!(resolved.password.is_none());
+        assert!(resolved.private_key_pem.is_none());
+        assert!(resolved.passphrase.is_none());
+
+        // 2. SshAgent -> Password without new password must be rejected
+        let err_pwd = vault.update_credential(
+            &created.id,
+            CredentialInput {
+                label: "Edge Host".to_string(),
+                username: "ops".to_string(),
+                auth_kind: CredentialAuthKind::Password,
+                password: None,
+                key_path: None,
+                private_key_pem: None,
+                passphrase: None,
+            },
+        );
+        assert!(matches!(err_pwd, Err(AppError::Validation(_))));
+
+        // 3. SshAgent -> ImportedKey without new PEM must be rejected
+        let err_pem = vault.update_credential(
+            &created.id,
+            CredentialInput {
+                label: "Edge Host".to_string(),
+                username: "ops".to_string(),
+                auth_kind: CredentialAuthKind::ImportedKey,
+                password: None,
+                key_path: None,
+                private_key_pem: None,
+                passphrase: None,
+            },
+        );
+        assert!(matches!(err_pem, Err(AppError::Validation(_))));
+
+        // 4. SshAgent -> ImportedKey WITH PEM and passphrase succeeds
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nAGENT_TRANSITION_KEY\n-----END OPENSSH PRIVATE KEY-----";
+        let as_imported = vault
+            .update_credential(
+                &created.id,
+                CredentialInput {
+                    label: "Edge Host".to_string(),
+                    username: "ops".to_string(),
+                    auth_kind: CredentialAuthKind::ImportedKey,
+                    password: None,
+                    key_path: None,
+                    private_key_pem: Some(Zeroizing::new(pem.to_string())),
+                    passphrase: Some(Zeroizing::new("key-pass".to_string())),
+                },
+            )
+            .expect("switch ssh_agent -> imported_key");
+        assert!(as_imported.has_secret);
+        assert!(as_imported.has_passphrase);
+
+        // 5. ImportedKey -> SshAgent must clear both encrypted_secret and encrypted_passphrase
+        let back_to_agent = vault
+            .update_credential(
+                &created.id,
+                CredentialInput {
+                    label: "Edge Host".to_string(),
+                    username: "ops".to_string(),
+                    auth_kind: CredentialAuthKind::SshAgent,
+                    password: None,
+                    key_path: None,
+                    private_key_pem: None,
+                    passphrase: None,
+                },
+            )
+            .expect("switch imported_key -> ssh_agent");
+        assert_eq!(back_to_agent.auth_kind, CredentialAuthKind::SshAgent);
+        assert!(!back_to_agent.has_secret);
+        assert!(!back_to_agent.has_passphrase);
+
+        let resolved_agent = vault
+            .resolve_credential_secret(&created.id)
+            .expect("resolve after imported_key -> ssh_agent");
+        assert!(resolved_agent.private_key_pem.is_none());
+        assert!(resolved_agent.passphrase.is_none());
+
+        // 6. SshAgent -> LocalKeyPath without passphrase succeeds with no stale passphrase
+        let as_local = vault
+            .update_credential(
+                &created.id,
+                CredentialInput {
+                    label: "Edge Host".to_string(),
+                    username: "ops".to_string(),
+                    auth_kind: CredentialAuthKind::LocalKeyPath,
+                    password: None,
+                    key_path: Some("~/.ssh/id_ed25519".to_string()),
+                    private_key_pem: None,
+                    passphrase: None,
+                },
+            )
+            .expect("switch ssh_agent -> local_key_path");
+        assert_eq!(as_local.auth_kind, CredentialAuthKind::LocalKeyPath);
+        assert!(!as_local.has_secret);
+        assert!(!as_local.has_passphrase);
 
         let _ = fs::remove_file(&path);
     }

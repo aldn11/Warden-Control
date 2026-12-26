@@ -31,6 +31,18 @@ export type AppShortcutAction =
   | "prevSession"
   | "zoomReset";
 
+export const TERMINAL_SHIFT_ENTER_SEQUENCE = "\x1b\r";
+
+export function isShiftEnterNewline(event: KeyboardEvent): boolean {
+  return (
+    event.key === "Enter" &&
+    event.shiftKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.metaKey
+  );
+}
+
 export function matchAppShortcut(
   event: KeyboardEvent,
 ): AppShortcutAction | null {
